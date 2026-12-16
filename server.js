@@ -1,0 +1,57 @@
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '.env') });
+
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const morgan = require('morgan');
+const cookieParser = require('cookie-parser');
+
+const connectDB = require('./db/db');
+const { connectRedis } = require('./db/redis');
+const authRoutes = require('./routes/auth.routes');
+const tmdbRoutes = require('./routes/tmdb.routes');
+const userRoutes = require('./routes/user.routes');
+const watchedRoutes = require('./routes/watched.routes');
+const watchlistRoutes = require('./routes/watchlist.routes');
+const { ensureGenresLoaded } = require('./services/tmdb.service');
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// Middleware
+app.use(helmet());
+app.use(
+  cors({
+    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    credentials: true,
+  })
+);
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(cookieParser());
+app.use(morgan('dev'));
+
+// Routes
+app.use('/api/auth', authRoutes);
+app.use('/api/tmdb', tmdbRoutes);
+app.use('/api/user', userRoutes);
+app.use('/api/watched', watchedRoutes);
+app.use('/api/watchlist', watchlistRoutes);
+
+
+// Start server after database and Redis connections succeed
+const startServer = async () => {
+  await connectDB();
+  await connectRedis();
+  await ensureGenresLoaded().catch((err) => {
+    console.error(`Genre sync warning: ${err.message}`);
+  });
+  app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  });
+};
+
+startServer();
+
+module.exports = app;
