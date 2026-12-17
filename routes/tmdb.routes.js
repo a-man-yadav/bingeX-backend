@@ -12,12 +12,14 @@ const {
   fetchSeasonEpisodes,
   fetchEpisodeDetails,
   fetchImageConfig,
+  fetchSpotlight,
 } = require('../controllers/tmdb.controller');
 
 const router = express.Router();
 
 // Config & Explore page endpoints
 router.get('/config/images', fetchImageConfig);
+router.get('/spotlight', fetchSpotlight);
 router.get('/top-rated', fetchTopRated);
 router.get('/trending', fetchTrending);
 router.get('/popular-week', fetchPopularThisWeek);

@@ -22,6 +22,18 @@ const handleError = (res, error) => {
   return res.status(500).json({ message: error.message || 'Internal server error' });
 };
 
+const STAT_FIELDS = [
+  'moviesWatchedCount',
+  'seriesCompletedCount',
+  'movieWatchMinutes',
+  'seriesWatchMinutes',
+];
+
+const getTodayIso = () => new Intl.DateTimeFormat('en-CA').format(new Date());
+
+const isReleasedDate = (dateStr) =>
+  typeof dateStr === 'string' && dateStr.length >= 10 && dateStr.slice(0, 10) <= getTodayIso();
+
 const adjustUserStats = async (userId, deltas) => {
   const inc = {};
   for (const [key, val] of Object.entries(deltas)) {
@@ -29,29 +41,18 @@ const adjustUserStats = async (userId, deltas) => {
   }
   if (Object.keys(inc).length === 0) return;
 
-  await User.findByIdAndUpdate(userId, { $inc: inc });
-  // Clamp any counter that could dip below 0 in edge cases
-  await User.updateOne(
-    {
-      _id: userId,
-      $or: [
-        { moviesWatchedCount: { $lt: 0 } },
-        { seriesCompletedCount: { $lt: 0 } },
-        { movieWatchMinutes: { $lt: 0 } },
-        { seriesWatchMinutes: { $lt: 0 } },
-      ],
-    },
-    [
-      {
-        $set: {
-          moviesWatchedCount: { $max: ['$moviesWatchedCount', 0] },
-          seriesCompletedCount: { $max: ['$seriesCompletedCount', 0] },
-          movieWatchMinutes: { $max: ['$movieWatchMinutes', 0] },
-          seriesWatchMinutes: { $max: ['$seriesWatchMinutes', 0] },
-        },
-      },
-    ]
+  const updated = await User.findByIdAndUpdate(userId, { $inc: inc }, { new: true }).select(
+    STAT_FIELDS.join(' ')
   );
+  if (!updated) return;
+
+  const clampSet = {};
+  for (const field of STAT_FIELDS) {
+    if ((updated[field] || 0) < 0) clampSet[field] = 0;
+  }
+  if (Object.keys(clampSet).length > 0) {
+    await User.updateOne({ _id: userId }, { $set: clampSet });
+  }
 };
 
 const buildSnapshot = (details, mediaType) => ({
@@ -93,10 +94,15 @@ const markMovieWatched = async (req, res) => {
       existing.lastWatchedAt = new Date();
       if (userRating !== undefined) existing.userRating = userRating;
       await existing.save();
+      await removeFromWatchlistIfPresent(req.user._id, numericId, 'movie');
       return res.status(200).json({ message: 'Movie already marked as watched', watched: existing });
     }
 
     const details = await tmdbService.getMediaDetails({ mediaType: 'movie', id: numericId });
+    if (details.releaseDate && !isReleasedDate(details.releaseDate)) {
+      return res.status(400).json({ message: 'Cannot mark an unreleased movie as watched' });
+    }
+
     const runtimeMinutes = Number(details.runtime) || 0;
 
     const watched = await Watched.create({
@@ -133,13 +139,13 @@ const markEpisodeWatched = async (req, res) => {
     const numericId = Number(tmdbId);
     const sNum = Number(seasonNumber);
     const eNum = Number(episodeNumber);
+    const rawIncludePrevious = req.body?.includePrevious;
+    const includePrevious =
+      rawIncludePrevious === 'season' || rawIncludePrevious === 'all'
+        ? rawIncludePrevious
+        : 'none';
 
-    const [seriesDetails, episodeDetails] = await Promise.all([
-      tmdbService.getMediaDetails({ mediaType: 'tv', id: numericId }),
-      tmdbService.getEpisodeDetails({ id: numericId, seasonNumber: sNum, episodeNumber: eNum }),
-    ]);
-
-    const runtimeMinutes = Number(episodeDetails.runtime) || 0;
+    const seriesDetails = await tmdbService.getMediaDetails({ mediaType: 'tv', id: numericId });
 
     let watched = await Watched.findOne({
       userId: req.user._id,
@@ -158,22 +164,83 @@ const markEpisodeWatched = async (req, res) => {
       });
     }
 
-    const alreadyWatched = watched.watchedEpisodes.some(
-      (ep) => ep.seasonNumber === sNum && ep.episodeNumber === eNum
+    const existingKeys = new Set(
+      watched.watchedEpisodes.map((ep) => `${ep.seasonNumber}:${ep.episodeNumber}`)
     );
 
-    if (alreadyWatched) {
+    const episodesToAdd = [];
+
+    if (includePrevious === 'none') {
+      const episodeDetails = await tmdbService.getEpisodeDetails({
+        id: numericId,
+        seasonNumber: sNum,
+        episodeNumber: eNum,
+      });
+      if (!isReleasedDate(episodeDetails.airDate)) {
+        return res.status(400).json({ message: 'Cannot mark an unreleased episode as watched' });
+      }
+      if (!existingKeys.has(`${sNum}:${eNum}`)) {
+        episodesToAdd.push({
+          seasonNumber: sNum,
+          episodeNumber: eNum,
+          runtimeMinutes: Number(episodeDetails.runtime) || 0,
+        });
+      }
+    } else {
+      const targetSeasons =
+        includePrevious === 'all' && sNum > 0
+          ? (seriesDetails.seasons || [])
+              .map((s) => s.seasonNumber)
+              .filter((num) => num >= 1 && num <= sNum)
+          : [sNum];
+
+      const seasonPayloads = await Promise.all(
+        targetSeasons.map((num) => tmdbService.getRawSeason({ id: numericId, seasonNumber: num }))
+      );
+
+      const currentSeasonPayload = seasonPayloads.find((s) => s.season_number === sNum);
+      const targetEp = currentSeasonPayload?.episodes?.find((ep) => ep.episode_number === eNum);
+      if (!targetEp || !isReleasedDate(targetEp.air_date)) {
+        return res.status(400).json({ message: 'Cannot mark an unreleased episode as watched' });
+      }
+
+      for (const seasonRaw of seasonPayloads) {
+        const currentSeasonNum = seasonRaw.season_number;
+        for (const ep of seasonRaw.episodes || []) {
+          if (currentSeasonNum === sNum && ep.episode_number > eNum) continue;
+          if (!isReleasedDate(ep.air_date)) continue;
+          const key = `${currentSeasonNum}:${ep.episode_number}`;
+          if (!existingKeys.has(key)) {
+            existingKeys.add(key);
+            episodesToAdd.push({
+              seasonNumber: currentSeasonNum,
+              episodeNumber: ep.episode_number,
+              runtimeMinutes: Number(ep.runtime) || 0,
+            });
+          }
+        }
+      }
+    }
+
+    if (episodesToAdd.length === 0) {
+      await removeFromWatchlistIfPresent(req.user._id, numericId, 'tv');
       return res.status(200).json({ message: 'Episode already marked as watched', watched });
     }
 
-    watched.watchedEpisodes.push({
-      seasonNumber: sNum,
-      episodeNumber: eNum,
-      runtimeMinutes,
-      watchedAt: new Date(),
-    });
-    watched.totalMinutes += runtimeMinutes;
-    watched.lastWatchedAt = new Date();
+    let addedMinutes = 0;
+    const now = new Date();
+    for (const ep of episodesToAdd) {
+      watched.watchedEpisodes.push({
+        seasonNumber: ep.seasonNumber,
+        episodeNumber: ep.episodeNumber,
+        runtimeMinutes: ep.runtimeMinutes,
+        watchedAt: now,
+      });
+      addedMinutes += ep.runtimeMinutes;
+    }
+
+    watched.totalMinutes += addedMinutes;
+    watched.lastWatchedAt = now;
 
     const wasCompleted = watched.isCompleted;
     const nowCompleted =
@@ -184,14 +251,19 @@ const markEpisodeWatched = async (req, res) => {
     await watched.save();
 
     await adjustUserStats(req.user._id, {
-      seriesWatchMinutes: runtimeMinutes,
+      seriesWatchMinutes: addedMinutes,
       seriesCompletedCount: !wasCompleted && nowCompleted ? 1 : 0,
     });
-    if (!wasCompleted && nowCompleted) {
-      await removeFromWatchlistIfPresent(req.user._id, numericId, 'tv');
-    }
+    await removeFromWatchlistIfPresent(req.user._id, numericId, 'tv');
 
-    return res.status(200).json({ message: 'Episode marked as watched', watched });
+    return res.status(200).json({
+      message:
+        episodesToAdd.length === 1
+          ? 'Episode marked as watched'
+          : `${episodesToAdd.length} episodes marked as watched`,
+      addedEpisodes: episodesToAdd.length,
+      watched,
+    });
   } catch (error) {
     return handleError(res, error);
   }
@@ -235,10 +307,15 @@ const markSeasonWatched = async (req, res) => {
       watched.watchedEpisodes.map((ep) => `${ep.seasonNumber}:${ep.episodeNumber}`)
     );
 
+    const releasedEpisodes = (seasonRaw.episodes || []).filter((ep) => isReleasedDate(ep.air_date));
+    if (releasedEpisodes.length === 0) {
+      return res.status(400).json({ message: 'No released episodes in this season yet' });
+    }
+
     let addedMinutes = 0;
     let addedEpisodesCount = 0;
 
-    for (const ep of seasonRaw.episodes || []) {
+    for (const ep of releasedEpisodes) {
       const key = `${sNum}:${ep.episode_number}`;
       if (!existingKeys.has(key)) {
         const epRuntime = Number(ep.runtime) || 0;
@@ -254,6 +331,7 @@ const markSeasonWatched = async (req, res) => {
     }
 
     if (addedEpisodesCount === 0) {
+      await removeFromWatchlistIfPresent(req.user._id, numericId, 'tv');
       return res.status(200).json({ message: 'Season already marked as watched', watched });
     }
 
@@ -272,9 +350,7 @@ const markSeasonWatched = async (req, res) => {
       seriesWatchMinutes: addedMinutes,
       seriesCompletedCount: !wasCompleted && nowCompleted ? 1 : 0,
     });
-    if (!wasCompleted && nowCompleted) {
-      await removeFromWatchlistIfPresent(req.user._id, numericId, 'tv');
-    }
+    await removeFromWatchlistIfPresent(req.user._id, numericId, 'tv');
 
     return res.status(200).json({
       message: `Season ${sNum} marked as watched (${addedEpisodesCount} episodes added)`,
@@ -412,6 +488,28 @@ const getWatchedList = async (req, res) => {
   }
 };
 
+const getWatchedStatus = async (req, res) => {
+  try {
+    const { mediaType, tmdbId } = req.params;
+    if (mediaType !== 'movie' && mediaType !== 'tv') {
+      return res.status(400).json({ message: 'mediaType must be movie or tv' });
+    }
+    if (!isDigits(tmdbId)) {
+      return res.status(400).json({ message: 'Valid numeric tmdbId is required' });
+    }
+
+    const watched = await Watched.findOne({
+      userId: req.user._id,
+      tmdbId: Number(tmdbId),
+      mediaType,
+    }).lean();
+
+    return res.status(200).json({ watched: watched || null });
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
 module.exports = {
   markMovieWatched,
   markEpisodeWatched,
@@ -419,4 +517,5 @@ module.exports = {
   unmarkEpisodeWatched,
   unmarkWatched,
   getWatchedList,
+  getWatchedStatus,
 };

@@ -162,9 +162,9 @@ const fetchPersonDetails = async (req, res) => {
 
 const fetchDiscover = async (req, res) => {
   try {
-    const mediaType = req.query.mediaType || 'movie';
-    if (!MEDIA_TYPES.has(mediaType)) {
-      return res.status(400).json({ message: 'mediaType must be movie or tv' });
+    const mediaType = req.query.mediaType || 'all';
+    if (!TRENDING_TYPES.has(mediaType)) {
+      return res.status(400).json({ message: 'mediaType must be all, movie, or tv' });
     }
 
     const data = await tmdbService.discoverMedia({
@@ -172,6 +172,7 @@ const fetchDiscover = async (req, res) => {
       page: parsePage(req.query.page),
       sortBy: req.query.sortBy,
       genre: req.query.genre,
+      keyword: req.query.keyword,
       year: req.query.year,
       minRating: req.query.minRating,
       maxRating: req.query.maxRating,
@@ -185,9 +186,9 @@ const fetchDiscover = async (req, res) => {
 
 const fetchGenres = async (req, res) => {
   try {
-    const mediaType = req.query.mediaType || 'movie';
-    if (!MEDIA_TYPES.has(mediaType)) {
-      return res.status(400).json({ message: 'mediaType must be movie or tv' });
+    const mediaType = req.query.mediaType || 'all';
+    if (!TRENDING_TYPES.has(mediaType)) {
+      return res.status(400).json({ message: 'mediaType must be all, movie, or tv' });
     }
 
     const data = await tmdbService.getGenres({ mediaType });
@@ -253,6 +254,15 @@ const fetchImageConfig = async (req, res) => {
   }
 };
 
+const fetchSpotlight = async (req, res) => {
+  try {
+    const data = await tmdbService.getSpotlight();
+    return res.status(200).json(data);
+  } catch (error) {
+    return handleTmdbError(res, error);
+  }
+};
+
 module.exports = {
   fetchTopRated,
   fetchTrending,
@@ -266,4 +276,5 @@ module.exports = {
   fetchSeasonEpisodes,
   fetchEpisodeDetails,
   fetchImageConfig,
+  fetchSpotlight,
 };

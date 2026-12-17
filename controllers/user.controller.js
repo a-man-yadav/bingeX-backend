@@ -6,17 +6,27 @@ const {
 } = require('../services/cloudinary.service');
 
 const buildProfilePayload = async (user) => {
-  const [recentMovies, recentSeries, seriesTrackedCount] = await Promise.all([
+  const [recentMovies, recentSeries, episodesAgg] = await Promise.all([
     Watched.find({ userId: user._id, mediaType: 'movie' })
       .sort({ lastWatchedAt: -1 })
-      .limit(10)
+      .limit(15)
       .lean(),
     Watched.find({ userId: user._id, mediaType: 'tv' })
       .sort({ lastWatchedAt: -1 })
-      .limit(10)
+      .limit(15)
       .lean(),
-    Watched.countDocuments({ userId: user._id, mediaType: 'tv' }),
+    Watched.aggregate([
+      { $match: { userId: user._id, mediaType: 'tv' } },
+      {
+        $group: {
+          _id: null,
+          total: { $sum: { $size: { $ifNull: ['$watchedEpisodes', []] } } },
+        },
+      },
+    ]),
   ]);
+
+  const episodesWatchedCount = episodesAgg[0]?.total || 0;
 
   return {
     user: {
@@ -29,12 +39,13 @@ const buildProfilePayload = async (user) => {
       banner: user.banner || { url: null, publicId: null },
       isEmailVerified: user.isEmailVerified,
       isPhoneVerified: user.isPhoneVerified,
+      createdAt: user.createdAt,
     },
     stats: {
       moviesWatchedCount: user.moviesWatchedCount || 0,
       movieWatchTime: formatWatchTime(user.movieWatchMinutes),
+      episodesWatchedCount,
       seriesCompletedCount: user.seriesCompletedCount || 0,
-      seriesTrackedCount,
       seriesWatchTime: formatWatchTime(user.seriesWatchMinutes),
     },
     recentMovies,

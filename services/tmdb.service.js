@@ -21,9 +21,17 @@ const IMAGE_CONFIG = {
 
 const tmdbClient = axios.create({
   baseURL: TMDB_BASE_URL,
-  timeout: 10000,
-  httpsAgent: new https.Agent({ family: 4 }),
+  timeout: 12000,
+  httpsAgent: new https.Agent({
+    family: 4,
+    keepAlive: true,
+    maxSockets: 6,
+  }),
 });
+
+const RETRYABLE_CODES = new Set(['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EPIPE', 'EAI_AGAIN']);
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const buildImageUrl = (filePath, size = 'w500') =>
   filePath ? `${IMAGE_CONFIG.baseUrl}/${size}${filePath}` : null;
@@ -78,9 +86,18 @@ const withCache = async (cacheKey, ttl, fetcher) => {
   return result;
 };
 
-const tmdbGet = async (endpoint, params = {}) => {
-  const { data } = await tmdbClient.get(endpoint, getAuthConfig(params));
-  return data;
+const tmdbGet = async (endpoint, params = {}, retries = 2) => {
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      const { data } = await tmdbClient.get(endpoint, getAuthConfig(params));
+      return data;
+    } catch (error) {
+      const shouldRetry = !error.response && RETRYABLE_CODES.has(error.code) && attempt < retries;
+      if (!shouldRetry) throw error;
+      await sleep(250 * (attempt + 1));
+    }
+  }
+  return null;
 };
 
 const genreMaps = {
@@ -170,11 +187,13 @@ const formatCard = (item, fallbackMediaType = 'movie') => {
     id: item.id,
     mediaType,
     name: item.title || item.name || '',
+    overview: item.overview || '',
     rating: Number((item.vote_average || 0).toFixed(1)),
     year: releaseDate ? releaseDate.slice(0, 4) : null,
     genres,
     poster: buildImageUrl(item.poster_path, IMAGE_CONFIG.posterSizes.medium),
     backdrop: buildImageUrl(item.backdrop_path, IMAGE_CONFIG.backdropSizes.small),
+    backdropLarge: buildImageUrl(item.backdrop_path, IMAGE_CONFIG.backdropSizes.medium),
   };
 };
 
@@ -389,23 +408,28 @@ const getPersonDetails = async ({ id }) => {
   };
 };
 
-const discoverMedia = async ({
-  mediaType = 'movie',
-  page = 1,
-  sortBy = 'popularity.desc',
+const buildDiscoverParams = ({
+  mediaType,
+  page,
+  sortBy,
   genre,
+  keyword,
   year,
   minRating,
   maxRating,
   language,
-} = {}) => {
+}) => {
+  const resolvedSort =
+    mediaType === 'tv' && sortBy === 'primary_release_date.desc' ? 'first_air_date.desc' : sortBy;
+
   const params = {
     page,
-    sort_by: sortBy,
+    sort_by: resolvedSort,
     include_adult: false,
   };
 
   if (genre) params.with_genres = genre;
+  if (keyword) params.with_keywords = keyword;
   if (minRating !== undefined && minRating !== '') params['vote_average.gte'] = minRating;
   if (maxRating !== undefined && maxRating !== '') params['vote_average.lte'] = maxRating;
   if (language) params.with_original_language = language;
@@ -417,13 +441,117 @@ const discoverMedia = async ({
     }
   }
 
+  return params;
+};
+
+const discoverMedia = async ({
+  mediaType = 'all',
+  page = 1,
+  sortBy = 'popularity.desc',
+  genre,
+  keyword,
+  year,
+  minRating,
+  maxRating,
+  language,
+} = {}) => {
   await ensureGenresLoaded();
-  const data = await tmdbGet(`/discover/${mediaType}`, params);
+
+  if (mediaType === 'all') {
+    const [movieSettled, tvSettled] = await Promise.allSettled([
+      tmdbGet(
+        '/discover/movie',
+        buildDiscoverParams({
+          mediaType: 'movie',
+          page,
+          sortBy,
+          genre,
+          keyword,
+          year,
+          minRating,
+          maxRating,
+          language,
+        })
+      ),
+      tmdbGet(
+        '/discover/tv',
+        buildDiscoverParams({
+          mediaType: 'tv',
+          page,
+          sortBy,
+          genre,
+          keyword,
+          year,
+          minRating,
+          maxRating,
+          language,
+        })
+      ),
+    ]);
+
+    if (movieSettled.status === 'rejected' && tvSettled.status === 'rejected') {
+      throw movieSettled.reason;
+    }
+
+    const movieData = movieSettled.status === 'fulfilled' ? movieSettled.value : { results: [] };
+    const tvData = tvSettled.status === 'fulfilled' ? tvSettled.value : { results: [] };
+
+    const combined = [
+      ...(movieData.results || []).map((item) => ({
+        ...formatCard(item, 'movie'),
+        _pop: item.popularity || 0,
+      })),
+      ...(tvData.results || []).map((item) => ({
+        ...formatCard(item, 'tv'),
+        _pop: item.popularity || 0,
+      })),
+    ];
+
+    combined.sort((a, b) => {
+      if (sortBy === 'vote_average.desc') return b.rating - a.rating;
+      if (sortBy === 'primary_release_date.desc') return Number(b.year || 0) - Number(a.year || 0);
+      return b._pop - a._pop;
+    });
+
+    return {
+      page,
+      totalPages: Math.max(movieData.total_pages || 1, tvData.total_pages || 1),
+      totalResults: (movieData.total_results || 0) + (tvData.total_results || 0),
+      results: combined.map(({ _pop, ...card }) => card),
+    };
+  }
+
+  const data = await tmdbGet(
+    `/discover/${mediaType}`,
+    buildDiscoverParams({
+      mediaType,
+      page,
+      sortBy,
+      genre,
+      keyword,
+      year,
+      minRating,
+      maxRating,
+      language,
+    })
+  );
   return formatListResponse(data, mediaType);
 };
 
-const getGenres = async ({ mediaType = 'movie' } = {}) => {
+const getGenres = async ({ mediaType = 'all' } = {}) => {
   await ensureGenresLoaded();
+
+  if (mediaType === 'all') {
+    const docs = await Genre.find().sort({ name: 1 }).lean();
+    const seen = new Map();
+    for (const doc of docs) {
+      if (!seen.has(doc.tmdbId)) {
+        seen.set(doc.tmdbId, { id: doc.tmdbId, name: doc.name });
+      }
+    }
+    return { genres: Array.from(seen.values()) };
+  }
+
   const docs = await Genre.find({ mediaType }).sort({ name: 1 }).lean();
   return {
     genres: docs.map((doc) => ({ id: doc.tmdbId, name: doc.name })),
@@ -435,27 +563,56 @@ const extractDirectors = (data, mediaType) => {
   const creators = mediaType === 'tv' ? data.created_by || [] : [];
 
   const unique = new Map();
-  for (const person of [...crewDirectors, ...creators]) {
+  for (const person of [...creators, ...crewDirectors]) {
     if (!unique.has(person.id)) {
       unique.set(person.id, {
         id: person.id,
         name: person.name,
+        role: person.job || 'Creator',
         profile: buildImageUrl(person.profile_path, IMAGE_CONFIG.profileSizes.small),
       });
     }
   }
-  return Array.from(unique.values());
+  return Array.from(unique.values()).slice(0, 6);
 };
+
+const extractProducers = (data) => {
+  const crew = data.credits?.crew || [];
+  const prioritized = [
+    ...crew.filter((member) => member.job === 'Producer'),
+    ...crew.filter((member) => member.job === 'Executive Producer'),
+  ];
+
+  const unique = new Map();
+  for (const person of prioritized) {
+    if (!unique.has(person.id)) {
+      unique.set(person.id, {
+        id: person.id,
+        name: person.name,
+        role: person.job || 'Producer',
+        profile: buildImageUrl(person.profile_path, IMAGE_CONFIG.profileSizes.small),
+      });
+    }
+  }
+  return Array.from(unique.values()).slice(0, 6);
+};
+
+const sortSeasonsWithSpecialsLast = (seasons = []) =>
+  [...seasons].sort((a, b) => {
+    if (a.seasonNumber === 0 && b.seasonNumber !== 0) return 1;
+    if (b.seasonNumber === 0 && a.seasonNumber !== 0) return -1;
+    return a.seasonNumber - b.seasonNumber;
+  });
 
 const getMediaDetails = async ({ mediaType = 'movie', id }) => {
   await ensureGenresLoaded();
-  return withCache(buildCacheKey(`details:${mediaType}:${id}`), CACHE_TTL_SHORT, async () => {
+  return withCache(buildCacheKey(`details:v2:${mediaType}:${id}`), CACHE_TTL_SHORT, async () => {
     const data = await tmdbGet(`/${mediaType}/${id}`, {
       append_to_response: 'credits,videos,similar',
     });
 
     const launchDate = data.release_date || data.first_air_date || '';
-    const actors = (data.credits?.cast || []).slice(0, 20).map((actor) => ({
+    const actors = (data.credits?.cast || []).slice(0, 12).map((actor) => ({
       id: actor.id,
       name: actor.name,
       character: actor.character || null,
@@ -488,6 +645,7 @@ const getMediaDetails = async ({ mediaType = 'movie', id }) => {
       backdrop: buildImageUrl(data.backdrop_path, IMAGE_CONFIG.backdropSizes.medium),
       actors,
       directors: extractDirectors(data, mediaType),
+      producers: extractProducers(data),
       trailers,
       similar: (data.similar?.results || []).slice(0, 12).map((item) => formatCard(item, mediaType)),
     };
@@ -499,6 +657,15 @@ const getMediaDetails = async ({ mediaType = 'movie', id }) => {
       };
     }
 
+    const mappedSeasons = (data.seasons || []).map((season) => ({
+      id: season.id,
+      seasonNumber: season.season_number,
+      name: season.name,
+      episodeCount: season.episode_count,
+      airDate: season.air_date || null,
+      poster: buildImageUrl(season.poster_path, IMAGE_CONFIG.posterSizes.small),
+    }));
+
     return {
       ...base,
       status: data.status || null,
@@ -506,14 +673,7 @@ const getMediaDetails = async ({ mediaType = 'movie', id }) => {
       lastAirDate: data.last_air_date || null,
       totalSeasons: data.number_of_seasons || 0,
       totalEpisodes: data.number_of_episodes || 0,
-      seasons: (data.seasons || []).map((season) => ({
-        id: season.id,
-        seasonNumber: season.season_number,
-        name: season.name,
-        episodeCount: season.episode_count,
-        airDate: season.air_date || null,
-        poster: buildImageUrl(season.poster_path, IMAGE_CONFIG.posterSizes.small),
-      })),
+      seasons: sortSeasonsWithSpecialsLast(mappedSeasons),
     };
   });
 };
@@ -522,7 +682,7 @@ const getRawSeason = ({ id, seasonNumber }) =>
   tmdbGet(`/tv/${id}/season/${seasonNumber}`);
 
 const getSeasonEpisodes = ({ id, seasonNumber }) =>
-  withCache(buildCacheKey(`season:${id}:${seasonNumber}`), CACHE_TTL_SHORT, async () => {
+  withCache(buildCacheKey(`season:v2:${id}:${seasonNumber}`), CACHE_TTL_SHORT, async () => {
     const data = await tmdbGet(`/tv/${id}/season/${seasonNumber}`);
 
     return {
@@ -535,6 +695,7 @@ const getSeasonEpisodes = ({ id, seasonNumber }) =>
         id: ep.id,
         episodeNumber: ep.episode_number,
         name: ep.name,
+        airDate: ep.air_date || null,
         rating: Number((ep.vote_average || 0).toFixed(1)),
       })),
     };
@@ -581,6 +742,63 @@ const getImageConfig = () =>
     };
   });
 
+const pickUniqueSpotlightItem = (items = [], fallbackMediaType, badge, seenKeys) => {
+  for (const item of items) {
+    const type = item.media_type || fallbackMediaType;
+    if (type !== 'movie' && type !== 'tv') continue;
+    if (!item.backdrop_path || !item.overview) continue;
+
+    const key = `${type}:${item.id}`;
+    if (seenKeys.has(key)) continue;
+
+    seenKeys.add(key);
+    return {
+      ...formatCard(item, type),
+      badge,
+    };
+  }
+  return null;
+};
+
+const getSpotlight = async () => {
+  await ensureGenresLoaded();
+
+  return withCache(buildCacheKey('spotlight'), CACHE_TTL_SHORT * 2, async () => {
+    const settled = await Promise.allSettled([
+      tmdbGet('/trending/all/day', { page: 1 }),
+      tmdbGet('/tv/on_the_air', { page: 1 }),
+      tmdbGet('/movie/now_playing', { page: 1 }),
+      tmdbGet('/movie/top_rated', { page: 1 }),
+      tmdbGet('/discover/movie', {
+        page: 1,
+        sort_by: 'vote_average.desc',
+        'vote_average.gte': 7.5,
+        'vote_count.gte': 250,
+        'vote_count.lte': 2500,
+        include_adult: false,
+      }),
+    ]);
+
+    const firstFailure = settled.find((r) => r.status === 'rejected')?.reason;
+    const val = (idx) => (settled[idx].status === 'fulfilled' ? settled[idx].value : { results: [] });
+
+    const seenKeys = new Set();
+    const candidates = [
+      pickUniqueSpotlightItem(val(0).results, undefined, '#1 Trending Today', seenKeys),
+      pickUniqueSpotlightItem(val(1).results, 'tv', 'Airing Now', seenKeys),
+      pickUniqueSpotlightItem(val(2).results, 'movie', 'In Theaters', seenKeys),
+      pickUniqueSpotlightItem(val(3).results, 'movie', "Critics' Pick", seenKeys),
+      pickUniqueSpotlightItem(val(4).results, 'movie', 'Hidden Gem', seenKeys),
+    ].filter(Boolean);
+
+    if (candidates.length === 0 && firstFailure) {
+      throw firstFailure;
+    }
+
+    return { results: candidates };
+  });
+};
+
 module.exports = {
   IMAGE_CONFIG,
   ensureGenresLoaded,
@@ -598,4 +816,5 @@ module.exports = {
   getSeasonEpisodes,
   getEpisodeDetails,
   getImageConfig,
+  getSpotlight,
 };

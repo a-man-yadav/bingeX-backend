@@ -14,6 +14,7 @@ const tmdbRoutes = require('./routes/tmdb.routes');
 const userRoutes = require('./routes/user.routes');
 const watchedRoutes = require('./routes/watched.routes');
 const watchlistRoutes = require('./routes/watchlist.routes');
+const playlistRoutes = require('./routes/playlist.routes');
 const { ensureGenresLoaded } = require('./services/tmdb.service');
 
 const app = express();
@@ -38,6 +39,7 @@ app.use('/api/tmdb', tmdbRoutes);
 app.use('/api/user', userRoutes);
 app.use('/api/watched', watchedRoutes);
 app.use('/api/watchlist', watchlistRoutes);
+app.use('/api/playlists', playlistRoutes);
 
 
 // Start server after database and Redis connections succeed

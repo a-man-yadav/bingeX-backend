@@ -49,6 +49,19 @@ const getWatchlist = async (req, res) => {
   }
 };
 
+const getWatchlistIds = async (req, res) => {
+  try {
+    const items = await Watchlist.find({ userId: req.user._id })
+      .select('tmdbId mediaType -_id')
+      .lean();
+    return res.status(200).json({
+      keys: items.map((item) => `${item.mediaType}:${item.tmdbId}`),
+    });
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
 const checkInWatchlist = async (req, res) => {
   try {
     const { mediaType, tmdbId } = req.params;
@@ -148,6 +161,7 @@ const removeFromWatchlist = async (req, res) => {
 
 module.exports = {
   getWatchlist,
+  getWatchlistIds,
   checkInWatchlist,
   addToWatchlist,
   removeFromWatchlist,

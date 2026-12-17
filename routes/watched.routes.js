@@ -7,6 +7,7 @@ const {
   unmarkEpisodeWatched,
   unmarkWatched,
   getWatchedList,
+  getWatchedStatus,
 } = require('../controllers/watched.controller');
 
 const router = express.Router();
@@ -14,6 +15,7 @@ const router = express.Router();
 router.use(protect);
 
 router.get('/', getWatchedList);
+router.get('/:mediaType/:tmdbId', getWatchedStatus);
 router.post('/movie/:tmdbId', markMovieWatched);
 router.post('/tv/:tmdbId/season/:seasonNumber/episode/:episodeNumber', markEpisodeWatched);
 router.post('/tv/:tmdbId/season/:seasonNumber', markSeasonWatched);

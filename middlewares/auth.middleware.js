@@ -14,35 +14,54 @@ const extractToken = (req) => {
   return null;
 };
 
+const resolveAuthUser = async (req) => {
+  const token = extractToken(req);
+  if (!token) {
+    return { status: 401, message: 'Please log in first' };
+  }
+
+  const secret = process.env.JWT_SECRET;
+  if (!secret) {
+    return { status: 500, message: 'JWT_SECRET is not configured in .env' };
+  }
+
+  let decoded;
+  try {
+    decoded = jwt.verify(token, secret);
+  } catch {
+    return { status: 401, message: 'Invalid or expired token. Please log in again.' };
+  }
+
+  const user = await User.findById(decoded.id);
+  if (!user) {
+    return { status: 401, message: 'User no longer exists' };
+  }
+
+  return { user };
+};
+
 const protect = async (req, res, next) => {
   try {
-    const token = extractToken(req);
-    if (!token) {
-      return res.status(401).json({ message: 'Please log in first' });
+    const result = await resolveAuthUser(req);
+    if (result.status) {
+      return res.status(result.status).json({ message: result.message });
     }
-
-    const secret = process.env.JWT_SECRET;
-    if (!secret) {
-      return res.status(500).json({ message: 'JWT_SECRET is not configured in .env' });
-    }
-
-    let decoded;
-    try {
-      decoded = jwt.verify(token, secret);
-    } catch {
-      return res.status(401).json({ message: 'Invalid or expired token. Please log in again.' });
-    }
-
-    const user = await User.findById(decoded.id);
-    if (!user) {
-      return res.status(401).json({ message: 'User no longer exists' });
-    }
-
-    req.user = user;
+    req.user = result.user;
     return next();
   } catch (error) {
     return res.status(500).json({ message: error.message || 'Internal server error' });
   }
 };
 
-module.exports = { protect };
+const optionalAuth = async (req, res, next) => {
+  try {
+    const result = await resolveAuthUser(req);
+    req.user = result.user || null;
+    return next();
+  } catch {
+    req.user = null;
+    return next();
+  }
+};
+
+module.exports = { protect, optionalAuth };
