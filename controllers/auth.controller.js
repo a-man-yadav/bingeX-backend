@@ -81,11 +81,14 @@ const sanitizeUser = (user) => ({
   googleId: user.googleId,
 });
 
-const getCookieOptions = () => ({
-  httpOnly: true,
-  secure: process.env.NODE_ENV === 'production',
-  sameSite: 'lax',
-});
+const getCookieOptions = () => {
+  const isProd = process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: isProd ? 'none' : 'lax',
+  };
+};
 
 const sendAuthResponse = (res, statusCode, user, message) => {
   const token = generateToken(user);

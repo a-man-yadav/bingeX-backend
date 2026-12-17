@@ -18,6 +18,7 @@ const playlistRoutes = require('./routes/playlist.routes');
 const { ensureGenresLoaded } = require('./services/tmdb.service');
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 5000;
 
 // Middleware
