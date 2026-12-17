@@ -155,8 +155,8 @@ const searchPublicPlaylists = async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
-    const query = typeof req.query.query === 'string' ? req.query.query.trim() : '';
-    const tag = typeof req.query.tag === 'string' ? req.query.tag.trim().toLowerCase() : '';
+    const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 100) : '';
+    const tag = typeof req.query.tag === 'string' ? req.query.tag.trim().toLowerCase().slice(0, 30) : '';
     const sortBy = req.query.sortBy || 'popular';
 
     const filter = { visibility: 'public' };

@@ -320,49 +320,87 @@ const getForYou = async ({ page = 1 } = {}) => {
   });
 };
 
-const searchExplore = async ({ query, page = 1 } = {}) => {
+const searchExplore = async ({ query, page = 1, pages = 1 } = {}) => {
   await ensureGenresLoaded();
-  const data = await tmdbGet('/search/multi', { query, page, include_adult: false });
-  const rawResults = data.results || [];
+  const normalizedQuery = String(query || '').trim().toLowerCase();
+  const pageCount = Math.min(3, Math.max(1, Number(pages) || 1));
 
-  const cards = [];
-  const seenCardKeys = new Set();
-  const people = [];
+  return withCache(
+    buildCacheKey('search:v2', { query: normalizedQuery, page, pages: pageCount }),
+    CACHE_TTL_SHORT,
+    async () => {
+      const firstPage = await tmdbGet('/search/multi', { query, page, include_adult: false });
+      const totalPages = firstPage.total_pages || 1;
 
-  for (const item of rawResults) {
-    if (item.media_type === 'movie' || item.media_type === 'tv') {
-      const key = `${item.media_type}:${item.id}`;
-      if (!seenCardKeys.has(key)) {
-        seenCardKeys.add(key);
-        cards.push(formatCard(item, item.media_type));
+      const extraPageNumbers = [];
+      for (let p = page + 1; p < page + pageCount && p <= totalPages; p += 1) {
+        extraPageNumbers.push(p);
       }
-    } else if (item.media_type === 'person') {
-      const knownForCards = (item.known_for || [])
-        .filter((kf) => kf.media_type === 'movie' || kf.media_type === 'tv')
-        .map((kf) => formatCard(kf, kf.media_type));
 
-      for (const kfCard of knownForCards) {
-        const key = `${kfCard.mediaType}:${kfCard.id}`;
-        if (!seenCardKeys.has(key)) {
-          seenCardKeys.add(key);
-          cards.push(kfCard);
+      const extraPages =
+        extraPageNumbers.length > 0
+          ? await Promise.all(
+              extraPageNumbers.map((p) =>
+                tmdbGet('/search/multi', { query, page: p, include_adult: false })
+              )
+            )
+          : [];
+
+      const rawResults = [
+        ...(firstPage.results || []),
+        ...extraPages.flatMap((res) => res.results || []),
+      ];
+
+      const cards = [];
+      const seenCardKeys = new Set();
+      const people = [];
+      const seenPeopleIds = new Set();
+
+      for (const item of rawResults) {
+        if (item.media_type === 'movie' || item.media_type === 'tv') {
+          const key = `${item.media_type}:${item.id}`;
+          if (!seenCardKeys.has(key)) {
+            seenCardKeys.add(key);
+            cards.push(formatCard(item, item.media_type));
+          }
+        } else if (item.media_type === 'person') {
+          const knownForCards = (item.known_for || [])
+            .filter((kf) => kf.media_type === 'movie' || kf.media_type === 'tv')
+            .map((kf) => formatCard(kf, kf.media_type));
+
+          for (const kfCard of knownForCards) {
+            const key = `${kfCard.mediaType}:${kfCard.id}`;
+            if (!seenCardKeys.has(key)) {
+              seenCardKeys.add(key);
+              cards.push(kfCard);
+            }
+          }
+
+          if (
+            !seenPeopleIds.has(item.id) &&
+            (item.profile_path || knownForCards.length > 0)
+          ) {
+            seenPeopleIds.add(item.id);
+            people.push({
+              ...formatPersonSummary(item),
+              popularity: item.popularity || 0,
+              knownFor: knownForCards,
+            });
+          }
         }
       }
 
-      people.push({
-        ...formatPersonSummary(item),
-        knownFor: knownForCards,
-      });
-    }
-  }
+      people.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
 
-  return {
-    page: data.page || 1,
-    totalPages: data.total_pages || 1,
-    totalResults: data.total_results || 0,
-    results: cards,
-    people,
-  };
+      return {
+        page: firstPage.page || 1,
+        totalPages,
+        totalResults: firstPage.total_results || 0,
+        results: pageCount > 1 ? cards.slice(0, 60) : cards,
+        people: people.slice(0, 6),
+      };
+    }
+  );
 };
 
 const getPersonDetails = async ({ id }) => {

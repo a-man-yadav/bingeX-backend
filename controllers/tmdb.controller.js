@@ -136,9 +136,13 @@ const fetchSearch = async (req, res) => {
       return res.status(400).json({ message: 'query parameter is required' });
     }
 
+    const rawPages = parseInt(req.query.pages, 10);
+    const pages = Number.isInteger(rawPages) ? Math.min(3, Math.max(1, rawPages)) : 1;
+
     const data = await tmdbService.searchExplore({
       query,
       page: parsePage(req.query.page),
+      pages,
     });
     return res.status(200).json(data);
   } catch (error) {

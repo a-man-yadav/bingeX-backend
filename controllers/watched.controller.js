@@ -510,6 +510,136 @@ const getWatchedStatus = async (req, res) => {
   }
 };
 
+const getContinueWatching = async (req, res) => {
+  try {
+    const trackedSeries = await Watched.find({
+      userId: req.user._id,
+      mediaType: 'tv',
+      isCompleted: false,
+    })
+      .sort({ lastWatchedAt: -1 })
+      .limit(12)
+      .lean();
+
+    if (trackedSeries.length === 0) {
+      return res.status(200).json({ results: [] });
+    }
+
+    const enriched = await Promise.all(
+      trackedSeries.map(async (doc) => {
+        try {
+          const details = await tmdbService.getMediaDetails({
+            mediaType: 'tv',
+            id: doc.tmdbId,
+          });
+          const watchedList = doc.watchedEpisodes || [];
+          const watchedKeys = new Set(
+            watchedList.map((ep) => `${ep.seasonNumber}:${ep.episodeNumber}`)
+          );
+          const watchedBySeason = {};
+          let maxSeason = 1;
+          let maxEpisode = 0;
+
+          for (const ep of watchedList) {
+            watchedBySeason[ep.seasonNumber] = (watchedBySeason[ep.seasonNumber] || 0) + 1;
+            if (
+              ep.seasonNumber > maxSeason ||
+              (ep.seasonNumber === maxSeason && ep.episodeNumber > maxEpisode)
+            ) {
+              maxSeason = ep.seasonNumber;
+              maxEpisode = ep.episodeNumber;
+            }
+          }
+
+          const regularSeasons = (details.seasons || [])
+            .filter((s) => s.seasonNumber >= 1)
+            .sort((a, b) => a.seasonNumber - b.seasonNumber);
+
+          let nextEpisode = null;
+
+          // First look for the next released unwatched episode at or after highest watched
+          for (const season of regularSeasons) {
+            const sNum = season.seasonNumber;
+            if (sNum < maxSeason) continue;
+            if (season.episodeCount > 0 && (watchedBySeason[sNum] || 0) >= season.episodeCount) {
+              continue;
+            }
+            if (season.airDate && !isReleasedDate(season.airDate)) continue;
+
+            const seasonData = await tmdbService.getSeasonEpisodes({
+              id: doc.tmdbId,
+              seasonNumber: sNum,
+            });
+            const candidate = (seasonData.episodes || []).find((ep) => {
+              if (sNum === maxSeason && ep.episodeNumber <= maxEpisode) return false;
+              return isReleasedDate(ep.airDate) && !watchedKeys.has(`${sNum}:${ep.episodeNumber}`);
+            });
+
+            if (candidate) {
+              nextEpisode = {
+                seasonNumber: sNum,
+                episodeNumber: candidate.episodeNumber,
+                name: candidate.name || `Episode ${candidate.episodeNumber}`,
+                airDate: candidate.airDate,
+              };
+              break;
+            }
+          }
+
+          // Fallback: check earlier seasons in case user skipped an earlier released episode
+          if (!nextEpisode) {
+            for (const season of regularSeasons) {
+              const sNum = season.seasonNumber;
+              if (season.episodeCount > 0 && (watchedBySeason[sNum] || 0) >= season.episodeCount) {
+                continue;
+              }
+              if (season.airDate && !isReleasedDate(season.airDate)) continue;
+
+              const seasonData = await tmdbService.getSeasonEpisodes({
+                id: doc.tmdbId,
+                seasonNumber: sNum,
+              });
+              const candidate = (seasonData.episodes || []).find(
+                (ep) => isReleasedDate(ep.airDate) && !watchedKeys.has(`${sNum}:${ep.episodeNumber}`)
+              );
+
+              if (candidate) {
+                nextEpisode = {
+                  seasonNumber: sNum,
+                  episodeNumber: candidate.episodeNumber,
+                  name: candidate.name || `Episode ${candidate.episodeNumber}`,
+                  airDate: candidate.airDate,
+                };
+                break;
+              }
+            }
+          }
+
+          if (!nextEpisode) return null;
+
+          return {
+            tmdbId: doc.tmdbId,
+            mediaType: 'tv',
+            name: doc.name,
+            year: doc.year,
+            poster: doc.poster,
+            tmdbRating: doc.tmdbRating,
+            watchedCount: watchedList.length,
+            totalEpisodes: details.totalEpisodes || 0,
+            nextEpisode,
+          };
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    return res.status(200).json({ results: enriched.filter(Boolean) });
+  } catch (error) {
+    return handleError(res, error);
+  }
+};
+
 module.exports = {
   markMovieWatched,
   markEpisodeWatched,
@@ -518,4 +648,5 @@ module.exports = {
   unmarkWatched,
   getWatchedList,
   getWatchedStatus,
+  getContinueWatching,
 };
