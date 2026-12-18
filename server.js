@@ -2,13 +2,14 @@ const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '.env') });
 
 const express = require('express');
+const mongoose = require('mongoose');
 const cors = require('cors');
 const helmet = require('helmet');
 const morgan = require('morgan');
 const cookieParser = require('cookie-parser');
 
 const connectDB = require('./db/db');
-const { connectRedis } = require('./db/redis');
+const { connectRedis, redis } = require('./db/redis');
 const authRoutes = require('./routes/auth.routes');
 const tmdbRoutes = require('./routes/tmdb.routes');
 const userRoutes = require('./routes/user.routes');
@@ -34,6 +35,20 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 app.use(morgan('dev'));
+
+// Health check routes (Render probes `/` and monitors can ping `/api/health`)
+app.get('/', (req, res) => {
+  res.status(200).json({ status: 'ok', service: 'bingex-backend' });
+});
+
+app.get('/api/health', (req, res) => {
+  res.status(200).json({
+    status: 'ok',
+    uptimeSeconds: Math.round(process.uptime()),
+    mongodb: mongoose.connection.readyState === 1 ? 'connected' : 'connecting',
+    redis: redis.status,
+  });
+});
 
 // Routes
 app.use('/api/auth', authRoutes);

@@ -22,8 +22,8 @@ const connectRedis = async () => {
     console.log('Redis connected');
     return redis;
   } catch (error) {
-    console.error(`Redis connection error: ${error.message}`);
-    process.exit(1);
+    console.error(`Redis initial connection warning: ${error.message}`);
+    return null;
   }
 };
 

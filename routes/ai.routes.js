@@ -1,5 +1,5 @@
 const express = require('express');
-const rateLimit = require('express-rate-limit');
+const { rateLimit } = require('express-rate-limit');
 const { protect } = require('../middlewares/auth.middleware');
 const { chatWithRecommendations } = require('../controllers/ai.controller');
 
