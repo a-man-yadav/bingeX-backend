@@ -427,7 +427,10 @@ const googleAuth = async (req, res) => {
 
     const { sub: googleId, email, email_verified: emailVerified, name, picture, aud } = googlePayload;
 
-    if (process.env.GOOGLE_CLIENT_ID && aud !== process.env.GOOGLE_CLIENT_ID) {
+    if (!process.env.GOOGLE_CLIENT_ID) {
+      return res.status(503).json({ message: 'Google Sign-In is not configured on the server' });
+    }
+    if (aud !== process.env.GOOGLE_CLIENT_ID) {
       return res.status(401).json({ message: 'Google token audience mismatch' });
     }
 
@@ -437,6 +440,9 @@ const googleAuth = async (req, res) => {
 
     const normalizedEmail = email.toLowerCase();
     const isVerified = emailVerified === true || emailVerified === 'true';
+    if (!isVerified) {
+      return res.status(401).json({ message: 'Google account email must be verified' });
+    }
 
     let user = await User.findOne({
       $or: [{ googleId }, { email: normalizedEmail }],

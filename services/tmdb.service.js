@@ -837,6 +837,46 @@ const getSpotlight = async () => {
   });
 };
 
+const findTitleCard = async ({ title, mediaType = 'movie', year } = {}) => {
+  if (!title || typeof title !== 'string' || !title.trim()) return null;
+  await ensureGenresLoaded();
+
+  const cleanTitle = title.trim();
+  const normalizedType = mediaType === 'tv' ? 'tv' : 'movie';
+  const cacheKey = buildCacheKey('pick', {
+    title: cleanTitle.toLowerCase(),
+    mediaType: normalizedType,
+    year: year ? String(year).slice(0, 4) : '',
+  });
+
+  return withCache(cacheKey, CACHE_TTL_SHORT * 6, async () => {
+    const endpoint = normalizedType === 'tv' ? '/search/tv' : '/search/movie';
+    const data = await tmdbGet(endpoint, {
+      query: cleanTitle,
+      include_adult: false,
+      page: 1,
+      ...(year && /^\d{4}$/.test(String(year).trim())
+        ? normalizedType === 'tv'
+          ? { first_air_date_year: String(year).trim() }
+          : { year: String(year).trim() }
+        : {}),
+    });
+
+    let candidate = (data?.results || [])[0];
+    if (!candidate && year) {
+      const retryData = await tmdbGet(endpoint, {
+        query: cleanTitle,
+        include_adult: false,
+        page: 1,
+      });
+      candidate = (retryData?.results || [])[0];
+    }
+
+    if (!candidate) return null;
+    return formatCard(candidate, normalizedType);
+  });
+};
+
 module.exports = {
   IMAGE_CONFIG,
   ensureGenresLoaded,
@@ -855,4 +895,5 @@ module.exports = {
   getEpisodeDetails,
   getImageConfig,
   getSpotlight,
+  findTitleCard,
 };
