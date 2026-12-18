@@ -403,46 +403,125 @@ const searchExplore = async ({ query, page = 1, pages = 1 } = {}) => {
   );
 };
 
+const getPersonWikipediaUrl = async (wikidataId) => {
+  if (!wikidataId || typeof wikidataId !== 'string') return null;
+  const cleanId = wikidataId.trim().toUpperCase();
+  if (!/^Q\d+$/.test(cleanId)) return null;
+
+  const cacheKey = `wiki:wikidata:${cleanId}`;
+  if (redis.status === 'ready') {
+    try {
+      const cached = await redis.get(cacheKey);
+      if (cached === 'NONE') return null;
+      if (cached) return cached;
+    } catch {
+      // Fall through to Wikidata API
+    }
+  }
+
+  try {
+    const { data } = await axios.get('https://www.wikidata.org/w/api.php', {
+      params: {
+        action: 'wbgetentities',
+        ids: cleanId,
+        props: 'sitelinks/urls',
+        sitefilter: 'enwiki',
+        format: 'json',
+      },
+      headers: {
+        'User-Agent': 'BingeX/1.0',
+      },
+      httpsAgent: new https.Agent({ family: 4 }),
+      timeout: 5000,
+    });
+
+    const entity = data?.entities?.[cleanId];
+    if (!entity || entity.missing !== undefined) return null;
+
+    const wikiUrl = entity.sitelinks?.enwiki?.url || null;
+    const validUrl =
+      typeof wikiUrl === 'string' && wikiUrl.startsWith('https://en.wikipedia.org/')
+        ? wikiUrl
+        : null;
+
+    if (redis.status === 'ready') {
+      try {
+        await redis.set(cacheKey, validUrl || 'NONE', 'EX', CACHE_TTL_LONG);
+      } catch {
+        // Ignore cache write errors
+      }
+    }
+
+    return validUrl;
+  } catch {
+    return null;
+  }
+};
+
 const getPersonDetails = async ({ id }) => {
   await ensureGenresLoaded();
-  const data = await tmdbGet(`/person/${id}`, {
-    append_to_response: 'combined_credits',
-  });
 
-  const seen = new Set();
-  const castCredits = (data.combined_credits?.cast || [])
-    .filter((item) => item.media_type === 'movie' || item.media_type === 'tv')
-    .filter((item) => {
-      const key = `${item.media_type}:${item.id}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
-    .map((item) => formatCard(item, item.media_type));
+  const personDetails = await withCache(
+    buildCacheKey(`person:v2:${id}`),
+    CACHE_TTL_SHORT,
+    async () => {
+      const data = await tmdbGet(`/person/${id}`, {
+        append_to_response: 'combined_credits,external_ids',
+      });
 
-  const directorSeen = new Set();
-  const directedCredits = (data.combined_credits?.crew || [])
-    .filter(
-      (item) =>
-        (item.media_type === 'movie' || item.media_type === 'tv') && item.job === 'Director'
-    )
-    .filter((item) => {
-      const key = `${item.media_type}:${item.id}`;
-      if (directorSeen.has(key)) return false;
-      directorSeen.add(key);
-      return true;
-    })
-    .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
-    .map((item) => formatCard(item, item.media_type));
+      const seen = new Set();
+      const castCredits = (data.combined_credits?.cast || [])
+        .filter((item) => item.media_type === 'movie' || item.media_type === 'tv')
+        .filter((item) => {
+          const key = `${item.media_type}:${item.id}`;
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        })
+        .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
+        .map((item) => formatCard(item, item.media_type));
+
+      const directorSeen = new Set();
+      const directedCredits = (data.combined_credits?.crew || [])
+        .filter(
+          (item) =>
+            (item.media_type === 'movie' || item.media_type === 'tv') && item.job === 'Director'
+        )
+        .filter((item) => {
+          const key = `${item.media_type}:${item.id}`;
+          if (directorSeen.has(key)) return false;
+          directorSeen.add(key);
+          return true;
+        })
+        .sort((a, b) => (b.popularity || 0) - (a.popularity || 0))
+        .map((item) => formatCard(item, item.media_type));
+
+      const rawImdbId = data.external_ids?.imdb_id || null;
+      const imdbId =
+        typeof rawImdbId === 'string' && /^nm\d+$/i.test(rawImdbId.trim())
+          ? rawImdbId.trim()
+          : null;
+
+      return {
+        ...formatPersonSummary(data),
+        biography: data.biography || '',
+        birthday: data.birthday || null,
+        placeOfBirth: data.place_of_birth || null,
+        wikidataId: data.external_ids?.wikidata_id || null,
+        imdbUrl: imdbId ? `https://www.imdb.com/name/${imdbId}/` : null,
+        actedIn: castCredits,
+        directed: directedCredits,
+      };
+    }
+  );
+
+  const wikipediaUrl = personDetails?.wikidataId
+    ? await getPersonWikipediaUrl(personDetails.wikidataId)
+    : null;
 
   return {
-    ...formatPersonSummary(data),
-    biography: data.biography || '',
-    birthday: data.birthday || null,
-    placeOfBirth: data.place_of_birth || null,
-    actedIn: castCredits,
-    directed: directedCredits,
+    ...personDetails,
+    wikipediaUrl,
   };
 };
 
@@ -642,78 +721,201 @@ const sortSeasonsWithSpecialsLast = (seasons = []) =>
     return a.seasonNumber - b.seasonNumber;
   });
 
-const getMediaDetails = async ({ mediaType = 'movie', id }) => {
-  await ensureGenresLoaded();
-  return withCache(buildCacheKey(`details:v2:${mediaType}:${id}`), CACHE_TTL_SHORT, async () => {
-    const data = await tmdbGet(`/${mediaType}/${id}`, {
-      append_to_response: 'credits,videos,similar',
+const mapProviderList = (list = []) => {
+  const seen = new Set();
+  const mapped = [];
+  for (const provider of list) {
+    if (!provider?.provider_id || seen.has(provider.provider_id)) continue;
+    seen.add(provider.provider_id);
+    mapped.push({
+      id: provider.provider_id,
+      name: provider.provider_name,
+      logo: provider.logo_path ? `${IMAGE_CONFIG.baseUrl}/w92${provider.logo_path}` : null,
+    });
+  }
+  return mapped;
+};
+
+const extractWatchProviders = (watchProvidersData, preferredRegion = 'IN') => {
+  const results = watchProvidersData?.results || {};
+  const regionCode = results[preferredRegion]
+    ? preferredRegion
+    : results.US
+      ? 'US'
+      : Object.keys(results)[0] || null;
+
+  if (!regionCode) {
+    return { region: preferredRegion, link: null, stream: [], rent: [], buy: [] };
+  }
+
+  const regional = results[regionCode] || {};
+  return {
+    region: regionCode,
+    link: regional.link || null,
+    stream: mapProviderList(regional.flatrate),
+    rent: mapProviderList(regional.rent),
+    buy: mapProviderList(regional.buy),
+  };
+};
+
+const getOmdbRatings = async (imdbId) => {
+  const omdbKey = (process.env.OMDB_API_KEY || '').trim();
+  if (!omdbKey || !imdbId || typeof imdbId !== 'string') return null;
+
+  const cleanImdbId = imdbId.trim();
+  const cacheKey = `omdb:ratings:${cleanImdbId}`;
+
+  if (redis.status === 'ready') {
+    try {
+      const cached = await redis.get(cacheKey);
+      if (cached) return JSON.parse(cached);
+    } catch {
+      // Fall through to OMDb API
+    }
+  }
+
+  try {
+    const { data } = await axios.get('https://www.omdbapi.com/', {
+      params: { i: cleanImdbId, apikey: omdbKey },
+      timeout: 5000,
     });
 
-    const launchDate = data.release_date || data.first_air_date || '';
-    const actors = (data.credits?.cast || []).slice(0, 12).map((actor) => ({
-      id: actor.id,
-      name: actor.name,
-      character: actor.character || null,
-      profile: buildImageUrl(actor.profile_path, IMAGE_CONFIG.profileSizes.small),
-    }));
+    if (!data || data.Response !== 'True') return null;
 
-    const trailers = (data.videos?.results || [])
-      .filter((v) => v.site === 'YouTube' && (v.type === 'Trailer' || v.type === 'Teaser'))
-      .map((v) => ({
-        id: v.id,
-        key: v.key,
-        name: v.name,
-        type: v.type,
-        url: `https://www.youtube.com/watch?v=${v.key}`,
-      }));
+    const ratingsList = Array.isArray(data.Ratings) ? data.Ratings : [];
+    const rtEntry = ratingsList.find((r) => r?.Source === 'Rotten Tomatoes');
+    const mcEntry = ratingsList.find((r) => r?.Source === 'Metacritic');
 
-    const base = {
-      id: data.id,
-      mediaType,
-      name: data.title || data.name || '',
-      tagline: data.tagline || null,
-      rating: Number((data.vote_average || 0).toFixed(1)),
-      voteCount: data.vote_count || 0,
-      overview: data.overview || '',
-      genres: data.genres || [],
-      launchYear: launchDate ? launchDate.slice(0, 4) : null,
-      releaseDate: launchDate || null,
-      poster: buildImageUrl(data.poster_path, IMAGE_CONFIG.posterSizes.medium),
-      posterLarge: buildImageUrl(data.poster_path, IMAGE_CONFIG.posterSizes.large),
-      backdrop: buildImageUrl(data.backdrop_path, IMAGE_CONFIG.backdropSizes.medium),
-      actors,
-      directors: extractDirectors(data, mediaType),
-      producers: extractProducers(data),
-      trailers,
-      similar: (data.similar?.results || []).slice(0, 12).map((item) => formatCard(item, mediaType)),
+    const imdbRating =
+      data.imdbRating && data.imdbRating !== 'N/A' ? data.imdbRating : null;
+    const imdbVotes =
+      data.imdbVotes && data.imdbVotes !== 'N/A' ? data.imdbVotes : null;
+    const rottenTomatoes =
+      rtEntry?.Value && rtEntry.Value !== 'N/A' ? rtEntry.Value : null;
+    const metascore =
+      mcEntry?.Value && mcEntry.Value !== 'N/A'
+        ? mcEntry.Value
+        : data.Metascore && data.Metascore !== 'N/A'
+          ? `${data.Metascore}/100`
+          : null;
+
+    const normalized = {
+      imdbId: cleanImdbId,
+      imdbUrl: `https://www.imdb.com/title/${cleanImdbId}/`,
+      imdbRating,
+      imdbVotes,
+      rottenTomatoes,
+      metascore,
     };
 
-    if (mediaType === 'movie') {
-      return {
-        ...base,
-        runtime: data.runtime || null,
-      };
+    if (redis.status === 'ready') {
+      try {
+        await redis.set(cacheKey, JSON.stringify(normalized), 'EX', CACHE_TTL_LONG);
+      } catch {
+        // Ignore cache write errors
+      }
     }
 
-    const mappedSeasons = (data.seasons || []).map((season) => ({
-      id: season.id,
-      seasonNumber: season.season_number,
-      name: season.name,
-      episodeCount: season.episode_count,
-      airDate: season.air_date || null,
-      poster: buildImageUrl(season.poster_path, IMAGE_CONFIG.posterSizes.small),
-    }));
+    return normalized;
+  } catch {
+    return null;
+  }
+};
 
-    return {
-      ...base,
-      status: data.status || null,
-      isOngoing: Boolean(data.in_production),
-      lastAirDate: data.last_air_date || null,
-      totalSeasons: data.number_of_seasons || 0,
-      totalEpisodes: data.number_of_episodes || 0,
-      seasons: sortSeasonsWithSpecialsLast(mappedSeasons),
-    };
-  });
+const getMediaDetails = async ({ mediaType = 'movie', id, region = 'IN' }) => {
+  await ensureGenresLoaded();
+  const safeRegion = /^[A-Z]{2}$/.test(String(region || '').toUpperCase())
+    ? String(region).toUpperCase()
+    : 'IN';
+
+  const tmdbDetails = await withCache(
+    buildCacheKey(`details:v3:${mediaType}:${id}:${safeRegion}`),
+    CACHE_TTL_SHORT,
+    async () => {
+      const data = await tmdbGet(`/${mediaType}/${id}`, {
+        append_to_response: 'credits,videos,similar,external_ids,watch/providers',
+      });
+
+      const launchDate = data.release_date || data.first_air_date || '';
+      const actors = (data.credits?.cast || []).slice(0, 12).map((actor) => ({
+        id: actor.id,
+        name: actor.name,
+        character: actor.character || null,
+        profile: buildImageUrl(actor.profile_path, IMAGE_CONFIG.profileSizes.small),
+      }));
+
+      const trailers = (data.videos?.results || [])
+        .filter((v) => v.site === 'YouTube' && (v.type === 'Trailer' || v.type === 'Teaser'))
+        .map((v) => ({
+          id: v.id,
+          key: v.key,
+          name: v.name,
+          type: v.type,
+          url: `https://www.youtube.com/watch?v=${v.key}`,
+        }));
+
+      const imdbId = data.external_ids?.imdb_id || null;
+      const base = {
+        id: data.id,
+        mediaType,
+        imdbId,
+        name: data.title || data.name || '',
+        tagline: data.tagline || null,
+        rating: Number((data.vote_average || 0).toFixed(1)),
+        voteCount: data.vote_count || 0,
+        overview: data.overview || '',
+        genres: data.genres || [],
+        launchYear: launchDate ? launchDate.slice(0, 4) : null,
+        releaseDate: launchDate || null,
+        poster: buildImageUrl(data.poster_path, IMAGE_CONFIG.posterSizes.medium),
+        posterLarge: buildImageUrl(data.poster_path, IMAGE_CONFIG.posterSizes.large),
+        backdrop: buildImageUrl(data.backdrop_path, IMAGE_CONFIG.backdropSizes.medium),
+        actors,
+        directors: extractDirectors(data, mediaType),
+        producers: extractProducers(data),
+        trailers,
+        watchProviders: extractWatchProviders(data['watch/providers'], safeRegion),
+        similar: (data.similar?.results || [])
+          .slice(0, 12)
+          .map((item) => formatCard(item, mediaType)),
+      };
+
+      if (mediaType === 'movie') {
+        return {
+          ...base,
+          runtime: data.runtime || null,
+        };
+      }
+
+      const mappedSeasons = (data.seasons || []).map((season) => ({
+        id: season.id,
+        seasonNumber: season.season_number,
+        name: season.name,
+        episodeCount: season.episode_count,
+        airDate: season.air_date || null,
+        poster: buildImageUrl(season.poster_path, IMAGE_CONFIG.posterSizes.small),
+      }));
+
+      return {
+        ...base,
+        status: data.status || null,
+        isOngoing: Boolean(data.in_production),
+        lastAirDate: data.last_air_date || null,
+        totalSeasons: data.number_of_seasons || 0,
+        totalEpisodes: data.number_of_episodes || 0,
+        seasons: sortSeasonsWithSpecialsLast(mappedSeasons),
+      };
+    }
+  );
+
+  const externalRatings = tmdbDetails?.imdbId
+    ? await getOmdbRatings(tmdbDetails.imdbId)
+    : null;
+
+  return {
+    ...tmdbDetails,
+    externalRatings,
+  };
 };
 
 const getRawSeason = ({ id, seasonNumber }) =>

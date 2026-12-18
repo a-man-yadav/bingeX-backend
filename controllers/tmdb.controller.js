@@ -212,7 +212,10 @@ const fetchMediaDetails = async (req, res) => {
       return res.status(400).json({ message: 'Valid numeric TMDB id is required' });
     }
 
-    const data = await tmdbService.getMediaDetails({ mediaType, id });
+    const rawRegion = typeof req.query.region === 'string' ? req.query.region.trim().toUpperCase() : '';
+    const region = /^[A-Z]{2}$/.test(rawRegion) ? rawRegion : 'IN';
+
+    const data = await tmdbService.getMediaDetails({ mediaType, id, region });
     return res.status(200).json(data);
   } catch (error) {
     return handleTmdbError(res, error);
