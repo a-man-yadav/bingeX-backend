@@ -140,7 +140,12 @@ const issueOtpRecord = async ({ key, cooldownKey, contactType, contactValue, dat
 
   await redis.set(key, payload, 'EX', OTP_TTL_SECONDS);
   await redis.set(cooldownKey, '1', 'EX', OTP_COOLDOWN_SECONDS);
-  await sendOtpNotification({ type: contactType, to: contactValue, otp, purpose });
+  try {
+    await sendOtpNotification({ type: contactType, to: contactValue, otp, purpose });
+  } catch (err) {
+    await redis.del(key, cooldownKey).catch(() => {});
+    throw err;
+  }
 
   return { cooldown: false };
 };
