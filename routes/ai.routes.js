@@ -1,6 +1,8 @@
 const express = require('express');
 const { rateLimit } = require('express-rate-limit');
 const { protect } = require('../middlewares/auth.middleware');
+const { validate } = require('../middlewares/validate.middleware');
+const { aiChatBodySchema } = require('../validators/schemas');
 const { chatWithRecommendations } = require('../controllers/ai.controller');
 
 const router = express.Router();
@@ -17,6 +19,6 @@ const aiRateLimiter = rateLimit({
 });
 
 router.use(protect);
-router.post('/chat', aiRateLimiter, chatWithRecommendations);
+router.post('/chat', aiRateLimiter, validate({ body: aiChatBodySchema }), chatWithRecommendations);
 
 module.exports = router;

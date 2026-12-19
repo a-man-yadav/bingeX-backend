@@ -10,6 +10,7 @@ const cookieParser = require('cookie-parser');
 
 const connectDB = require('./db/db');
 const { connectRedis, redis } = require('./db/redis');
+const { notFoundHandler, errorHandler } = require('./middlewares/error.middleware');
 const authRoutes = require('./routes/auth.routes');
 const tmdbRoutes = require('./routes/tmdb.routes');
 const userRoutes = require('./routes/user.routes');
@@ -58,6 +59,10 @@ app.use('/api/watched', watchedRoutes);
 app.use('/api/watchlist', watchlistRoutes);
 app.use('/api/playlists', playlistRoutes);
 app.use('/api/ai', aiRoutes);
+
+// Centralized 404 & Error Handling
+app.use('/api', notFoundHandler);
+app.use(errorHandler);
 
 
 // Start server after database and Redis connections succeed

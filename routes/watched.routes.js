@@ -1,5 +1,13 @@
 const express = require('express');
 const { protect } = require('../middlewares/auth.middleware');
+const { validate } = require('../middlewares/validate.middleware');
+const {
+  mediaParamsSchema,
+  movieIdParamSchema,
+  seasonParamSchema,
+  episodeParamSchema,
+  watchedRatingBodySchema,
+} = require('../validators/schemas');
 const {
   markMovieWatched,
   markEpisodeWatched,
@@ -17,11 +25,27 @@ router.use(protect);
 
 router.get('/', getWatchedList);
 router.get('/continue-watching', getContinueWatching);
-router.get('/:mediaType/:tmdbId', getWatchedStatus);
-router.post('/movie/:tmdbId', markMovieWatched);
-router.post('/tv/:tmdbId/season/:seasonNumber/episode/:episodeNumber', markEpisodeWatched);
-router.post('/tv/:tmdbId/season/:seasonNumber', markSeasonWatched);
-router.delete('/tv/:tmdbId/season/:seasonNumber/episode/:episodeNumber', unmarkEpisodeWatched);
-router.delete('/:mediaType/:tmdbId', unmarkWatched);
+router.get('/:mediaType/:tmdbId', validate({ params: mediaParamsSchema }), getWatchedStatus);
+router.post(
+  '/movie/:tmdbId',
+  validate({ params: movieIdParamSchema, body: watchedRatingBodySchema }),
+  markMovieWatched
+);
+router.post(
+  '/tv/:tmdbId/season/:seasonNumber/episode/:episodeNumber',
+  validate({ params: episodeParamSchema, body: watchedRatingBodySchema }),
+  markEpisodeWatched
+);
+router.post(
+  '/tv/:tmdbId/season/:seasonNumber',
+  validate({ params: seasonParamSchema }),
+  markSeasonWatched
+);
+router.delete(
+  '/tv/:tmdbId/season/:seasonNumber/episode/:episodeNumber',
+  validate({ params: episodeParamSchema }),
+  unmarkEpisodeWatched
+);
+router.delete('/:mediaType/:tmdbId', validate({ params: mediaParamsSchema }), unmarkWatched);
 
 module.exports = router;

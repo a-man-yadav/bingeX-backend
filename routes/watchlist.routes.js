@@ -1,5 +1,7 @@
 const express = require('express');
 const { protect } = require('../middlewares/auth.middleware');
+const { validate } = require('../middlewares/validate.middleware');
+const { mediaParamsSchema } = require('../validators/schemas');
 const {
   getWatchlist,
   getWatchlistIds,
@@ -14,8 +16,8 @@ router.use(protect);
 
 router.get('/', getWatchlist);
 router.get('/ids', getWatchlistIds);
-router.get('/check/:mediaType/:tmdbId', checkInWatchlist);
-router.post('/:mediaType/:tmdbId', addToWatchlist);
-router.delete('/:mediaType/:tmdbId', removeFromWatchlist);
+router.get('/check/:mediaType/:tmdbId', validate({ params: mediaParamsSchema }), checkInWatchlist);
+router.post('/:mediaType/:tmdbId', validate({ params: mediaParamsSchema }), addToWatchlist);
+router.delete('/:mediaType/:tmdbId', validate({ params: mediaParamsSchema }), removeFromWatchlist);
 
 module.exports = router;

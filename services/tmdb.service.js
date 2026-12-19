@@ -64,7 +64,10 @@ const buildCacheKey = (prefix, params = {}) => {
 };
 
 const withCache = async (cacheKey, ttl, fetcher) => {
-  if (ttl > 0 && redis.status === 'ready') {
+  const redisReady = ttl > 0 && redis.status === 'ready';
+  const staleKey = `${cacheKey}:stale`;
+
+  if (redisReady) {
     try {
       const cached = await redis.get(cacheKey);
       if (cached) return JSON.parse(cached);
@@ -73,17 +76,34 @@ const withCache = async (cacheKey, ttl, fetcher) => {
     }
   }
 
-  const result = await fetcher();
+  try {
+    const result = await fetcher();
 
-  if (ttl > 0 && redis.status === 'ready') {
-    try {
-      await redis.set(cacheKey, JSON.stringify(result), 'EX', ttl);
-    } catch {
-      // Ignore cache write errors
+    if (redis.status === 'ready' && ttl > 0) {
+      const serialized = JSON.stringify(result);
+      await Promise.allSettled([
+        redis.set(cacheKey, serialized, 'EX', ttl),
+        redis.set(staleKey, serialized, 'EX', CACHE_TTL_LONG),
+      ]);
     }
-  }
 
-  return result;
+    return result;
+  } catch (error) {
+    const isTransientFailure =
+      !error.response || error.response.status >= 500 || error.response.status === 429;
+    if (isTransientFailure && redis.status === 'ready' && ttl > 0) {
+      try {
+        const stale = await redis.get(staleKey);
+        if (stale) {
+          console.warn(`Upstream TMDB failed for ${cacheKey}, serving stale cache`);
+          return JSON.parse(stale);
+        }
+      } catch {
+        // Ignore stale cache read failure
+      }
+    }
+    throw error;
+  }
 };
 
 const tmdbGet = async (endpoint, params = {}, retries = 2) => {
@@ -191,7 +211,7 @@ const formatCard = (item, fallbackMediaType = 'movie') => {
     rating: Number((item.vote_average || 0).toFixed(1)),
     year: releaseDate ? releaseDate.slice(0, 4) : null,
     genres,
-    poster: buildImageUrl(item.poster_path, IMAGE_CONFIG.posterSizes.medium),
+    poster: buildImageUrl(item.poster_path, IMAGE_CONFIG.posterSizes.small),
     backdrop: buildImageUrl(item.backdrop_path, IMAGE_CONFIG.backdropSizes.small),
     backdropLarge: buildImageUrl(item.backdrop_path, IMAGE_CONFIG.backdropSizes.medium),
   };

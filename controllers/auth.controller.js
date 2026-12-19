@@ -100,7 +100,6 @@ const sendAuthResponse = (res, statusCode, user, message) => {
 
   return res.status(statusCode).json({
     message,
-    token,
     user: sanitizeUser(user),
   });
 };
@@ -112,6 +111,10 @@ const buildGoogleUsername = (name, email) => {
 };
 
 const handleControllerError = (res, error) => {
+  if (error.statusCode) {
+    return res.status(error.statusCode).json({ message: error.message });
+  }
+
   if (error.name === 'ValidationError') {
     const messages = Object.values(error.errors).map((err) => err.message);
     return res.status(400).json({ message: messages[0] || 'Validation failed', errors: messages });
@@ -125,7 +128,18 @@ const handleControllerError = (res, error) => {
   return res.status(500).json({ message: error.message || 'Internal server error' });
 };
 
+const ensureOtpRedisReady = () => {
+  if (redis.status !== 'ready') {
+    const err = new Error(
+      'Verification service is temporarily unavailable. Please try again shortly.'
+    );
+    err.statusCode = 503;
+    throw err;
+  }
+};
+
 const issueOtpRecord = async ({ key, cooldownKey, contactType, contactValue, data = {}, purpose }) => {
+  ensureOtpRedisReady();
   const cooldownActive = await redis.get(cooldownKey);
   if (cooldownActive) {
     return { cooldown: true };
@@ -151,6 +165,7 @@ const issueOtpRecord = async ({ key, cooldownKey, contactType, contactValue, dat
 };
 
 const verifyStoredOtp = async ({ key, otp, expiredMessage }) => {
+  ensureOtpRedisReady();
   const storedRaw = await redis.get(key);
   if (!storedRaw) {
     return { errorStatus: 400, errorMessage: expiredMessage };
@@ -324,6 +339,7 @@ const verifyOtp = async (req, res) => {
  */
 const resendOtp = async (req, res) => {
   try {
+    ensureOtpRedisReady();
     const contact = resolveContact(req.body);
     if (contact.error) {
       return res.status(400).json({ message: contact.error });
@@ -419,6 +435,7 @@ const googleAuth = async (req, res) => {
     try {
       const response = await axios.get('https://oauth2.googleapis.com/tokeninfo', {
         params: { id_token: idToken },
+        timeout: 5000,
       });
       googlePayload = response.data;
     } catch {
