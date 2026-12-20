@@ -11,7 +11,6 @@ const OTP_TTL_SECONDS = 300;
 const OTP_COOLDOWN_SECONDS = 60;
 const MAX_OTP_ATTEMPTS = 5;
 const EMAIL_REGEX = /^\S+@\S+\.\S+$/;
-const PHONE_REGEX = /^\+?[1-9]\d{9,14}$/;
 
 const otpKey = (value) => `otp:signup:${value}`;
 const otpCooldownKey = (value) => `otp:cooldown:${value}`;
@@ -27,33 +26,19 @@ const verifyOtpHash = (submittedOtp, storedHash) => {
   return crypto.timingSafeEqual(submittedBuffer, storedBuffer);
 };
 
-const resolveContact = (body = {}) => {
-  const { email, phone, identifier } = body;
+const resolveEmailContact = (body = {}) => {
+  const raw =
+    (typeof body.email === 'string' && body.email.trim()) ||
+    (typeof body.identifier === 'string' && body.identifier.trim()) ||
+    '';
 
-  if (typeof email === 'string' && email.trim()) {
-    const normalized = email.trim().toLowerCase();
-    if (!EMAIL_REGEX.test(normalized)) return { error: 'Please provide a valid email' };
-    return { type: 'email', value: normalized };
+  if (!raw) return { error: 'Email is required' };
+
+  const normalized = raw.toLowerCase();
+  if (!EMAIL_REGEX.test(normalized)) {
+    return { error: 'Please provide a valid email' };
   }
-
-  if (typeof phone === 'string' && phone.trim()) {
-    const normalized = phone.trim();
-    if (!PHONE_REGEX.test(normalized)) return { error: 'Please provide a valid mobile number' };
-    return { type: 'phone', value: normalized };
-  }
-
-  if (typeof identifier === 'string' && identifier.trim()) {
-    const normalized = identifier.trim();
-    if (normalized.includes('@')) {
-      const lowered = normalized.toLowerCase();
-      if (!EMAIL_REGEX.test(lowered)) return { error: 'Please provide a valid email' };
-      return { type: 'email', value: lowered };
-    }
-    if (!PHONE_REGEX.test(normalized)) return { error: 'Please provide a valid mobile number' };
-    return { type: 'phone', value: normalized };
-  }
-
-  return { error: 'Email or phone is required' };
+  return { type: 'email', value: normalized };
 };
 
 const generateToken = (user) => {
@@ -71,13 +56,11 @@ const sanitizeUser = (user) => ({
   id: user._id,
   username: user.username,
   email: user.email,
-  phone: user.phone,
   bio: user.bio || '',
   avatar: user.avatar || { url: null, publicId: null },
   banner: user.banner || { url: null, publicId: null },
   role: user.role,
   isEmailVerified: user.isEmailVerified,
-  isPhoneVerified: user.isPhoneVerified,
   googleId: user.googleId,
 });
 
@@ -190,12 +173,12 @@ const verifyStoredOtp = async ({ key, otp, expiredMessage }) => {
   return { stored };
 };
 
-const issueSignupOtp = (contactType, contactValue, pendingData) =>
+const issueSignupOtp = (emailValue, pendingData) =>
   issueOtpRecord({
-    key: otpKey(contactValue),
-    cooldownKey: otpCooldownKey(contactValue),
-    contactType,
-    contactValue,
+    key: otpKey(emailValue),
+    cooldownKey: otpCooldownKey(emailValue),
+    contactType: 'email',
+    contactValue: emailValue,
     data: pendingData,
     purpose: 'signup',
   });
@@ -205,59 +188,35 @@ const issueSignupOtp = (contactType, contactValue, pendingData) =>
  */
 const signup = async (req, res) => {
   try {
-    const { username, email, phone, identifier, password } = req.body || {};
-
-    let normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-    let normalizedPhone = typeof phone === 'string' ? phone.trim() : '';
-
-    if (!normalizedEmail && !normalizedPhone && typeof identifier === 'string' && identifier.trim()) {
-      const contactFromIdentifier = resolveContact({ identifier });
-      if (contactFromIdentifier.error) {
-        return res.status(400).json({ message: contactFromIdentifier.error });
-      }
-      if (contactFromIdentifier.type === 'email') normalizedEmail = contactFromIdentifier.value;
-      if (contactFromIdentifier.type === 'phone') normalizedPhone = contactFromIdentifier.value;
+    const { username, email, identifier, password } = req.body || {};
+    const contact = resolveEmailContact({ email, identifier });
+    if (contact.error) {
+      return res.status(400).json({ message: contact.error });
     }
 
-    if (
-      typeof username !== 'string' ||
-      typeof password !== 'string' ||
-      !username.trim() ||
-      !password ||
-      (!normalizedEmail && !normalizedPhone)
-    ) {
+    if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || !password) {
       return res.status(400).json({
-        message: 'Username, password, and either email or phone are required',
+        message: 'Username, email, and password are required',
       });
     }
 
     const tempUser = new User({
       username,
-      email: normalizedEmail || undefined,
-      phone: normalizedPhone || undefined,
+      email: contact.value,
       password,
     });
     await tempUser.validate();
 
-    const orConditions = [];
-    if (tempUser.email) orConditions.push({ email: tempUser.email });
-    if (tempUser.phone) orConditions.push({ phone: tempUser.phone });
-
-    const existingUser = await User.findOne({ $or: orConditions });
+    const existingUser = await User.findOne({ email: tempUser.email });
     if (existingUser) {
-      return res.status(409).json({ message: 'User already exists with this email or phone' });
+      return res.status(409).json({ message: 'User already exists with this email' });
     }
-
-    const primaryContact = tempUser.email
-      ? { type: 'email', value: tempUser.email }
-      : { type: 'phone', value: tempUser.phone };
 
     const passwordHash = await bcrypt.hash(password, 10);
 
-    const { cooldown } = await issueSignupOtp(primaryContact.type, primaryContact.value, {
+    const { cooldown } = await issueSignupOtp(tempUser.email, {
       username: tempUser.username,
       email: tempUser.email,
-      phone: tempUser.phone,
       passwordHash,
     });
 
@@ -268,8 +227,8 @@ const signup = async (req, res) => {
     }
 
     return res.status(200).json({
-      message: `OTP sent to ${primaryContact.type}. Please verify to complete signup.`,
-      sentTo: primaryContact.type,
+      message: 'OTP sent to email. Please verify to complete signup.',
+      sentTo: 'email',
       expiresIn: OTP_TTL_SECONDS,
     });
   } catch (error) {
@@ -278,11 +237,11 @@ const signup = async (req, res) => {
 };
 
 /**
- * Step 2 (Verify OTP page): Check OTP from Redis, create user in MongoDB, and issue auth token.
+ * Step 2 (Verify OTP page): Check OTP from Redis, create user in MongoDB, and issue auth cookie.
  */
 const verifyOtp = async (req, res) => {
   try {
-    const contact = resolveContact(req.body);
+    const contact = resolveEmailContact(req.body);
     if (contact.error) {
       return res.status(400).json({ message: contact.error });
     }
@@ -305,23 +264,17 @@ const verifyOtp = async (req, res) => {
     }
     const { stored } = verification;
 
-    const orConditions = [];
-    if (stored.email) orConditions.push({ email: stored.email });
-    if (stored.phone) orConditions.push({ phone: stored.phone });
-
-    const existingUser = await User.findOne({ $or: orConditions });
+    const existingUser = await User.findOne({ email: stored.email });
     if (existingUser) {
       await redis.del(key, otpCooldownKey(contact.value));
-      return res.status(409).json({ message: 'User already exists with this email or phone' });
+      return res.status(409).json({ message: 'User already exists with this email' });
     }
 
     const user = new User({
       username: stored.username,
       email: stored.email,
-      phone: stored.phone,
       password: stored.passwordHash,
-      isEmailVerified: contact.type === 'email',
-      isPhoneVerified: contact.type === 'phone',
+      isEmailVerified: true,
     });
     user.$locals.skipPasswordHash = true;
     await user.save();
@@ -340,7 +293,7 @@ const verifyOtp = async (req, res) => {
 const resendOtp = async (req, res) => {
   try {
     ensureOtpRedisReady();
-    const contact = resolveContact(req.body);
+    const contact = resolveEmailContact(req.body);
     if (contact.error) {
       return res.status(400).json({ message: contact.error });
     }
@@ -352,11 +305,10 @@ const resendOtp = async (req, res) => {
       });
     }
 
-    const { username, email, phone, passwordHash } = JSON.parse(storedRaw);
-    const { cooldown } = await issueSignupOtp(contact.type, contact.value, {
+    const { username, email, passwordHash } = JSON.parse(storedRaw);
+    const { cooldown } = await issueSignupOtp(contact.value, {
       username,
       email,
-      phone,
       passwordHash,
     });
 
@@ -367,7 +319,7 @@ const resendOtp = async (req, res) => {
     }
 
     return res.status(200).json({
-      message: `OTP resent to ${contact.type}`,
+      message: 'OTP resent to email',
       expiresIn: OTP_TTL_SECONDS,
     });
   } catch (error) {
@@ -376,29 +328,19 @@ const resendOtp = async (req, res) => {
 };
 
 /**
- * Authenticate an existing user using email or phone (or generic identifier) and password.
+ * Authenticate an existing user using email and password.
  */
 const login = async (req, res) => {
   try {
-    const { email, phone, identifier, password } = req.body || {};
-
-    const rawIdentifier =
-      (typeof email === 'string' && email.trim()) ||
-      (typeof phone === 'string' && phone.trim()) ||
-      (typeof identifier === 'string' && identifier.trim()) ||
-      '';
-
-    if (!rawIdentifier || !password) {
+    const { password } = req.body || {};
+    const contact = resolveEmailContact(req.body);
+    if (contact.error || !password) {
       return res.status(400).json({
-        message: 'Email or phone and password are required',
+        message: contact.error || 'Email and password are required',
       });
     }
 
-    const query = rawIdentifier.includes('@')
-      ? { email: rawIdentifier.toLowerCase() }
-      : { phone: rawIdentifier };
-
-    const user = await User.findOne(query).select('+password');
+    const user = await User.findOne({ email: contact.value }).select('+password');
     if (!user) {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
@@ -499,26 +441,26 @@ const googleAuth = async (req, res) => {
 };
 
 /**
- * Send a password reset OTP to an existing user's email or phone via Redis.
+ * Send a password reset OTP to an existing user's email via Redis.
  */
 const forgotPassword = async (req, res) => {
   try {
-    const contact = resolveContact(req.body);
+    const contact = resolveEmailContact(req.body);
     if (contact.error) {
       return res.status(400).json({ message: contact.error });
     }
 
-    const user = await User.findOne({ [contact.type]: contact.value });
+    const user = await User.findOne({ email: contact.value });
     if (!user) {
       return res.status(200).json({
-        message: `If an account exists with this ${contact.type}, an OTP has been sent.`,
+        message: 'If an account exists with this email, an OTP has been sent.',
       });
     }
 
     const { cooldown } = await issueOtpRecord({
       key: resetOtpKey(contact.value),
       cooldownKey: resetCooldownKey(contact.value),
-      contactType: contact.type,
+      contactType: 'email',
       contactValue: contact.value,
       purpose: 'reset',
     });
@@ -528,7 +470,7 @@ const forgotPassword = async (req, res) => {
     }
 
     return res.status(200).json({
-      message: `Password reset OTP sent to ${contact.type}`,
+      message: 'Password reset OTP sent to email',
       expiresIn: OTP_TTL_SECONDS,
     });
   } catch (error) {
@@ -541,7 +483,7 @@ const forgotPassword = async (req, res) => {
  */
 const resetPassword = async (req, res) => {
   try {
-    const contact = resolveContact(req.body);
+    const contact = resolveEmailContact(req.body);
     if (contact.error) {
       return res.status(400).json({ message: contact.error });
     }
@@ -565,7 +507,7 @@ const resetPassword = async (req, res) => {
       return res.status(verification.errorStatus).json({ message: verification.errorMessage });
     }
 
-    const user = await User.findOne({ [contact.type]: contact.value }).select('+password');
+    const user = await User.findOne({ email: contact.value }).select('+password');
     if (!user) {
       return res.status(404).json({ message: 'User not found' });
     }

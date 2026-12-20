@@ -88,50 +88,20 @@ const sendEmailOtp = async (to, otp, purpose) => {
   return true;
 };
 
-const sendSmsOtp = async (to, otp, purpose) => {
-  const sid = process.env.TWILIO_ACCOUNT_SID;
-  const authToken = process.env.TWILIO_AUTH_TOKEN;
-  const from = process.env.TWILIO_PHONE_NUMBER;
-  if (!sid || !authToken || !from) return false;
-
-  const actionText = purpose === 'reset' ? 'reset your BingeX password' : 'verify your BingeX account';
-  const body = new URLSearchParams({
-    To: to,
-    From: from,
-    Body: `Your OTP to ${actionText} is ${otp}. Valid for 5 minutes.`,
-  });
-
-  const auth = Buffer.from(`${sid}:${authToken}`).toString('base64');
-  await axios.post(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, body.toString(), {
-    headers: {
-      Authorization: `Basic ${auth}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    timeout: 10000,
-  });
-
-  return true;
-};
-
-const sendOtpNotification = async ({ type, to, otp, purpose = 'signup' }) => {
-  const sent =
-    type === 'email'
-      ? await sendEmailOtp(to, otp, purpose)
-      : await sendSmsOtp(to, otp, purpose);
+const sendOtpNotification = async ({ to, otp, purpose = 'signup' }) => {
+  const sent = await sendEmailOtp(to, otp, purpose);
 
   if (sent) {
-    return { delivered: true, channel: type };
+    return { delivered: true, channel: 'email' };
   }
 
   if (process.env.NODE_ENV !== 'production') {
-    console.log(`[OTP:${purpose}] ${type}: ${to} -> ${otp}`);
+    console.log(`[OTP:${purpose}] email: ${to} -> ${otp}`);
     return { delivered: false, channel: 'console' };
   }
 
   throw new Error(
-    type === 'email'
-      ? 'Email OTP service is not configured (set BREVO_API_KEY or SMTP credentials)'
-      : 'SMS OTP service is not configured (set TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER)'
+    'Email OTP service is not configured (set BREVO_API_KEY or SMTP credentials)'
   );
 };
 

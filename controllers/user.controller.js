@@ -33,12 +33,10 @@ const buildProfilePayload = async (user) => {
       id: user._id,
       username: user.username,
       email: user.email,
-      phone: user.phone,
       bio: user.bio || '',
       avatar: user.avatar || { url: null, publicId: null },
       banner: user.banner || { url: null, publicId: null },
       isEmailVerified: user.isEmailVerified,
-      isPhoneVerified: user.isPhoneVerified,
       createdAt: user.createdAt,
     },
     stats: {

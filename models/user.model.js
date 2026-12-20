@@ -26,20 +26,11 @@ const userSchema = new mongoose.Schema(
     },
     email: {
       type: String,
+      required: [true, 'Email is required'],
       unique: true,
-      sparse: true,
       lowercase: true,
       trim: true,
-      set: emptyToUndefined,
       match: [/^\S+@\S+\.\S+$/, 'Please provide a valid email'],
-    },
-    phone: {
-      type: String,
-      unique: true,
-      sparse: true,
-      trim: true,
-      set: emptyToUndefined,
-      match: [/^\+?[1-9]\d{9,14}$/, 'Please provide a valid mobile number'],
     },
     password: {
       type: String,
@@ -71,10 +62,6 @@ const userSchema = new mongoose.Schema(
       set: emptyToUndefined,
     },
     isEmailVerified: {
-      type: Boolean,
-      default: false,
-    },
-    isPhoneVerified: {
       type: Boolean,
       default: false,
     },
@@ -126,12 +113,6 @@ const userSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
-
-userSchema.pre('validate', function () {
-  if (!this.email && !this.phone) {
-    this.invalidate('email', 'Either email or phone number is required');
-  }
-});
 
 userSchema.pre('save', async function () {
   if (!this.isModified('password') || !this.password || this.$locals?.skipPasswordHash) return;

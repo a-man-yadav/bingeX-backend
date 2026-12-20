@@ -7,11 +7,10 @@ const optionalTrimmed = z.string().trim().optional();
 
 const contactFields = {
   email: optionalTrimmed,
-  phone: optionalTrimmed,
   identifier: optionalTrimmed,
 };
 
-const hasContact = (val) => Boolean(val.email || val.phone || val.identifier);
+const hasContact = (val) => Boolean(val.email || val.identifier);
 
 const otpValueSchema = z.preprocess(
   (val) => (typeof val === 'number' ? String(val) : typeof val === 'string' ? val.trim() : ''),
@@ -24,27 +23,27 @@ const signupSchema = z
     password: z.string({ error: 'Password is required' }).min(1, 'Password is required'),
     ...contactFields,
   })
-  .refine(hasContact, { message: 'Username, password, and either email or phone are required' });
+  .refine(hasContact, { message: 'Username, email, and password are required' });
 
 const verifyOtpSchema = z
   .object({
     otp: otpValueSchema,
     ...contactFields,
   })
-  .refine(hasContact, { message: 'Email or phone is required' });
+  .refine(hasContact, { message: 'Email is required' });
 
 const contactOnlySchema = z
   .object({
     ...contactFields,
   })
-  .refine(hasContact, { message: 'Email or phone is required' });
+  .refine(hasContact, { message: 'Email is required' });
 
 const loginSchema = z
   .object({
-    password: z.string({ error: 'Password is required' }).min(1, 'Email or phone and password are required'),
+    password: z.string({ error: 'Password is required' }).min(1, 'Email and password are required'),
     ...contactFields,
   })
-  .refine(hasContact, { message: 'Email or phone and password are required' });
+  .refine(hasContact, { message: 'Email and password are required' });
 
 const googleAuthSchema = z.object({
   idToken: nonEmptyTrimmed('Google idToken'),
@@ -56,7 +55,7 @@ const resetPasswordSchema = z
     newPassword: z.string({ error: 'newPassword is required' }).min(1, 'OTP and newPassword are required'),
     ...contactFields,
   })
-  .refine(hasContact, { message: 'Email or phone is required' });
+  .refine(hasContact, { message: 'Email is required' });
 
 const digitsString = (label) =>
   z.string({ error: `${label} is required` }).regex(/^\d+$/, `Valid numeric ${label} is required`);
