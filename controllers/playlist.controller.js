@@ -318,7 +318,7 @@ const addItemToPlaylist = async (req, res) => {
       });
     }
 
-    const details = await tmdbService.getMediaDetails({ mediaType, id: numericId });
+    const details = await tmdbService.getMediaSnapshot({ mediaType, id: numericId });
 
     playlist.items.push({
       tmdbId: numericId,

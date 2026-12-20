@@ -180,6 +180,7 @@ const fetchDiscover = async (req, res) => {
       year: req.query.year,
       minRating: req.query.minRating,
       maxRating: req.query.maxRating,
+      minVotes: req.query.minVotes,
       language: req.query.language,
     });
     return res.status(200).json(data);

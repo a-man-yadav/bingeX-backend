@@ -123,6 +123,7 @@ const episodeParamSchema = z.object({
 const watchedRatingBodySchema = z
   .object({
     userRating: z.union([z.number(), z.string(), z.null()]).optional(),
+    includePrevious: z.enum(['none', 'season', 'all']).optional(),
   })
   .optional();
 
@@ -149,7 +150,8 @@ const aiChatBodySchema = z.object({
     .array(
       z.object({
         role: z.string(),
-        content: z.string(),
+        text: z.string().optional(),
+        content: z.string().optional(),
       })
     )
     .optional(),

@@ -8,11 +8,12 @@ let cachedWorkingGroqModel = null;
 
 const NON_CHAT_MODEL_RE = /(whisper|guard|tts|audio|speech|embed|safeguard|orpheus)/i;
 const PREFERRED_GROQ_MODELS = [
-  'llama-3.3-70b-versatile',
-  'openai/gpt-oss-120b',
-  'qwen/qwen3-32b',
-  'llama-3.1-8b-instant',
   'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+  'qwen/qwen3-32b',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
 ];
 
 const RESPONSE_SCHEMA = {
@@ -313,6 +314,71 @@ const generateMovieRecommendations = async ({
   return parseGeminiJson(candidateText);
 };
 
+const correctSearchQuery = async (rawQuery) => {
+  const groqKey = (process.env.GROQ_API_KEY || '').trim();
+  const cleaned = String(rawQuery || '').trim().slice(0, 80);
+  if (!groqKey || !cleaned) return null;
+
+  const configuredModel = (process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL).trim();
+  const initialModel = cachedWorkingGroqModel || configuredModel;
+  const messages = [
+    {
+      role: 'system',
+      content:
+        'You fix spelling mistakes in movie, TV series, actor, or director search queries. Reply with ONLY the corrected search name (no quotes, no explanation). If already valid or unknown, repeat it as-is.',
+    },
+    { role: 'user', content: cleaned },
+  ];
+
+  const askModel = async (model) => {
+    const { data } = await axios.post(
+      'https://api.groq.com/openai/v1/chat/completions',
+      { model, temperature: 0, max_tokens: 256, messages },
+      {
+        headers: {
+          Authorization: `Bearer ${groqKey}`,
+          'Content-Type': 'application/json',
+        },
+        timeout: 4500,
+      }
+    );
+    const raw = data?.choices?.[0]?.message?.content || '';
+    const cleanedReply = raw
+      .replace(/<think>[\s\S]*?<\/think>/gi, '')
+      .trim()
+      .replace(/^["']|["']$/g, '');
+    return cleanedReply || null;
+  };
+
+  try {
+    let corrected;
+    try {
+      corrected = await askModel(initialModel);
+      cachedWorkingGroqModel = initialModel;
+    } catch (err) {
+      if (!isModelUnavailableError(err)) return null;
+      cachedWorkingGroqModel = null;
+      const candidates = await fetchAvailableGroqChatModels(groqKey, initialModel);
+      for (const candidate of candidates) {
+        try {
+          corrected = await askModel(candidate);
+          cachedWorkingGroqModel = candidate;
+          break;
+        } catch (candidateErr) {
+          if (!isModelUnavailableError(candidateErr)) return null;
+        }
+      }
+    }
+
+    if (!corrected || corrected.length > 80) return null;
+    if (corrected.toLowerCase() === cleaned.toLowerCase()) return null;
+    return corrected;
+  } catch {
+    return null;
+  }
+};
+
 module.exports = {
   generateMovieRecommendations,
+  correctSearchQuery,
 };

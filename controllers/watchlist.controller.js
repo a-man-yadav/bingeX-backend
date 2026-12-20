@@ -105,7 +105,7 @@ const addToWatchlist = async (req, res) => {
       return res.status(200).json({ message: 'Already in watchlist', item: existing });
     }
 
-    const details = await tmdbService.getMediaDetails({ mediaType, id: numericId });
+    const details = await tmdbService.getMediaSnapshot({ mediaType, id: numericId });
 
     const item = await Watchlist.create({
       userId: req.user._id,
