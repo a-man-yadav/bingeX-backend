@@ -1,11 +1,21 @@
 const Watchlist = require('../models/watchlist.model');
 const User = require('../models/user.model');
 const tmdbService = require('../services/tmdb.service');
+const { runInTransaction } = require('../utils/dbTransaction');
 
 const MEDIA_TYPES = new Set(['movie', 'tv']);
 const isDigits = (value) => /^\d+$/.test(String(value));
+const withSession = (options, session) => (session ? { ...options, session } : options);
 
 const handleError = (res, error) => {
+  if (error.code === 11000) {
+    const field = Object.keys(error.keyPattern || {})[0] || 'record';
+    return res.status(409).json({ message: `Conflict: duplicate ${field}` });
+  }
+  if (error.name === 'ValidationError' && error.errors) {
+    const messages = Object.values(error.errors).map((e) => e.message);
+    return res.status(400).json({ message: messages[0] || 'Validation failed', errors: messages });
+  }
   if (error.response?.status === 404) {
     return res.status(404).json({ message: 'TMDB item not found' });
   }
@@ -95,35 +105,61 @@ const addToWatchlist = async (req, res) => {
     }
 
     const numericId = Number(tmdbId);
-    const existing = await Watchlist.findOne({
+    const existingOutside = await Watchlist.findOne({
       userId: req.user._id,
       tmdbId: numericId,
       mediaType,
-    });
+    }).lean();
 
-    if (existing) {
-      return res.status(200).json({ message: 'Already in watchlist', item: existing });
+    if (existingOutside) {
+      return res.status(200).json({ message: 'Already in watchlist', item: existingOutside });
     }
 
     const details = await tmdbService.getMediaSnapshot({ mediaType, id: numericId });
 
-    const item = await Watchlist.create({
-      userId: req.user._id,
-      tmdbId: numericId,
-      mediaType,
-      name: details.name,
-      year: details.launchYear,
-      poster: details.poster,
-      backdrop: details.backdrop,
-      tmdbRating: details.rating,
-      genres: details.genres || [],
+    const { created, item } = await runInTransaction(async (session, onRollback) => {
+      const existing = await Watchlist.findOne(
+        { userId: req.user._id, tmdbId: numericId, mediaType },
+        null,
+        withSession({}, session)
+      );
+
+      if (existing) {
+        return { created: false, item: existing };
+      }
+
+      const [createdItem] = await Watchlist.create(
+        [
+          {
+            userId: req.user._id,
+            tmdbId: numericId,
+            mediaType,
+            name: details.name,
+            year: details.launchYear,
+            poster: details.poster,
+            backdrop: details.backdrop,
+            tmdbRating: details.rating,
+            genres: details.genres || [],
+          },
+        ],
+        withSession({}, session)
+      );
+
+      onRollback?.(() => Watchlist.deleteOne({ _id: createdItem._id }));
+
+      await User.findByIdAndUpdate(
+        req.user._id,
+        { $addToSet: { watchlist: createdItem._id } },
+        withSession({}, session)
+      );
+
+      return { created: true, item: createdItem };
     });
 
-    await User.findByIdAndUpdate(req.user._id, {
-      $addToSet: { watchlist: item._id },
+    return res.status(created ? 201 : 200).json({
+      message: created ? 'Added to watchlist' : 'Already in watchlist',
+      item,
     });
-
-    return res.status(201).json({ message: 'Added to watchlist', item });
   } catch (error) {
     return handleError(res, error);
   }
@@ -139,19 +175,32 @@ const removeFromWatchlist = async (req, res) => {
       return res.status(400).json({ message: 'Valid numeric tmdbId is required' });
     }
 
-    const removed = await Watchlist.findOneAndDelete({
-      userId: req.user._id,
-      tmdbId: Number(tmdbId),
-      mediaType,
+    const removed = await runInTransaction(async (session, onRollback) => {
+      const doc = await Watchlist.findOneAndDelete(
+        {
+          userId: req.user._id,
+          tmdbId: Number(tmdbId),
+          mediaType,
+        },
+        withSession({}, session)
+      );
+
+      if (!doc) return null;
+
+      onRollback?.(() => Watchlist.create([doc.toObject()]).catch(() => {}));
+
+      await User.findByIdAndUpdate(
+        req.user._id,
+        { $pull: { watchlist: doc._id } },
+        withSession({}, session)
+      );
+
+      return doc;
     });
 
     if (!removed) {
       return res.status(404).json({ message: 'Item not found in watchlist' });
     }
-
-    await User.findByIdAndUpdate(req.user._id, {
-      $pull: { watchlist: removed._id },
-    });
 
     return res.status(200).json({ message: 'Removed from watchlist' });
   } catch (error) {

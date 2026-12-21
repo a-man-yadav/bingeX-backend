@@ -10,7 +10,8 @@ const cookieParser = require('cookie-parser');
 
 const connectDB = require('./db/db');
 const { connectRedis, redis } = require('./db/redis');
-const { notFoundHandler, errorHandler } = require('./middlewares/error.middleware');
+const { isTrustedOrigin, csrfProtection } = require('./middlewares/csrf.middleware');
+const { AppError, notFoundHandler, errorHandler } = require('./middlewares/error.middleware');
 const authRoutes = require('./routes/auth.routes');
 const tmdbRoutes = require('./routes/tmdb.routes');
 const userRoutes = require('./routes/user.routes');
@@ -28,14 +29,22 @@ const PORT = process.env.PORT || 5000;
 app.use(helmet());
 app.use(
   cors({
-    origin: process.env.CLIENT_URL || 'http://localhost:5173',
+    origin: (origin, callback) => {
+      if (!origin || isTrustedOrigin(origin)) {
+        return callback(null, true);
+      }
+      return callback(new AppError('Origin not allowed by CORS', 403));
+    },
     credentials: true,
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token'],
+    exposedHeaders: ['X-CSRF-Token'],
   })
 );
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 app.use(morgan('dev'));
+app.use('/api', csrfProtection);
 
 // Health check routes (Render probes `/` and monitors can ping `/api/health`)
 app.get('/', (req, res) => {
@@ -77,6 +86,8 @@ const startServer = async () => {
   });
 };
 
-startServer();
+if (require.main === module) {
+  startServer();
+}
 
 module.exports = app;

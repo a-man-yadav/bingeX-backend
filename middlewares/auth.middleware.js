@@ -37,6 +37,13 @@ const resolveAuthUser = async (req) => {
     return { status: 401, message: 'User no longer exists' };
   }
 
+  if (
+    typeof decoded.tokenVersion !== 'number' ||
+    decoded.tokenVersion !== (user.tokenVersion ?? 0)
+  ) {
+    return { status: 401, message: 'Session expired or invalidated. Please log in again.' };
+  }
+
   return { user };
 };
 
@@ -64,4 +71,4 @@ const optionalAuth = async (req, res, next) => {
   }
 };
 
-module.exports = { protect, optionalAuth };
+module.exports = { protect, optionalAuth, resolveAuthUser };

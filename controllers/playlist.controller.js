@@ -70,6 +70,13 @@ const formatPlaylist = (playlist, currentUserId, includeItems = true) => {
 };
 
 const handleError = (res, error) => {
+  if (error.statusCode) {
+    return res.status(error.statusCode).json({ message: error.message });
+  }
+  if (error.code === 11000) {
+    const field = Object.keys(error.keyPattern || {})[0] || 'record';
+    return res.status(409).json({ message: `Conflict: duplicate ${field}` });
+  }
   if (error.name === 'ValidationError') {
     const messages = Object.values(error.errors).map((err) => err.message);
     return res.status(400).json({ message: messages[0] || 'Validation failed', errors: messages });
@@ -233,27 +240,32 @@ const updatePlaylist = async (req, res) => {
       return res.status(400).json({ message: 'Invalid playlist id' });
     }
 
-    const playlist = await Playlist.findById(id);
-    if (!playlist) {
-      return res.status(404).json({ message: 'Playlist not found' });
-    }
-    if (getOwnerId(playlist) !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'Only the owner can edit this playlist' });
-    }
-
     const { title, description, tags, visibility } = req.body || {};
+    const updateFields = {};
 
-    if (title !== undefined) playlist.title = title;
-    if (description !== undefined) playlist.description = description;
-    if (tags !== undefined) playlist.tags = normalizeTags(tags);
+    if (title !== undefined) updateFields.title = title;
+    if (description !== undefined) updateFields.description = description;
+    if (tags !== undefined) updateFields.tags = normalizeTags(tags);
     if (visibility !== undefined) {
       if (!VISIBILITIES.has(visibility)) {
         return res.status(400).json({ message: 'visibility must be public or private' });
       }
-      playlist.visibility = visibility;
+      updateFields.visibility = visibility;
     }
 
-    await playlist.save();
+    const playlist = await Playlist.findOneAndUpdate(
+      { _id: id, userId: req.user._id },
+      { $set: updateFields },
+      { new: true, runValidators: true }
+    );
+
+    if (!playlist) {
+      const exists = await Playlist.exists({ _id: id });
+      if (!exists) {
+        return res.status(404).json({ message: 'Playlist not found' });
+      }
+      return res.status(403).json({ message: 'Only the owner can edit this playlist' });
+    }
 
     return res.status(200).json({
       message: 'Playlist updated successfully',
@@ -271,15 +283,15 @@ const deletePlaylist = async (req, res) => {
       return res.status(400).json({ message: 'Invalid playlist id' });
     }
 
-    const playlist = await Playlist.findById(id);
-    if (!playlist) {
-      return res.status(404).json({ message: 'Playlist not found' });
-    }
-    if (getOwnerId(playlist) !== req.user._id.toString()) {
+    const deleted = await Playlist.findOneAndDelete({ _id: id, userId: req.user._id });
+    if (!deleted) {
+      const exists = await Playlist.exists({ _id: id });
+      if (!exists) {
+        return res.status(404).json({ message: 'Playlist not found' });
+      }
       return res.status(403).json({ message: 'Only the owner can delete this playlist' });
     }
 
-    await playlist.deleteOne();
     return res.status(200).json({ message: 'Playlist deleted successfully' });
   } catch (error) {
     return handleError(res, error);
@@ -299,28 +311,28 @@ const addItemToPlaylist = async (req, res) => {
       return res.status(400).json({ message: 'Valid numeric tmdbId is required' });
     }
 
-    const playlist = await Playlist.findById(id);
-    if (!playlist) {
+    const numericId = Number(tmdbId);
+    const precheck = await Playlist.findById(id);
+    if (!precheck) {
       return res.status(404).json({ message: 'Playlist not found' });
     }
-    if (getOwnerId(playlist) !== req.user._id.toString()) {
+    if (getOwnerId(precheck) !== req.user._id.toString()) {
       return res.status(403).json({ message: 'Only the owner can modify this playlist' });
     }
 
-    const numericId = Number(tmdbId);
-    const exists = playlist.items.some(
+    const alreadyPresent = precheck.items.some(
       (item) => item.tmdbId === numericId && item.mediaType === mediaType
     );
-    if (exists) {
+    if (alreadyPresent) {
       return res.status(200).json({
         message: 'Item already in playlist',
-        playlist: formatPlaylist(playlist, req.user._id),
+        playlist: formatPlaylist(precheck, req.user._id),
       });
     }
 
     const details = await tmdbService.getMediaSnapshot({ mediaType, id: numericId });
 
-    playlist.items.push({
+    const newItem = {
       tmdbId: numericId,
       mediaType,
       name: details.name,
@@ -330,13 +342,37 @@ const addItemToPlaylist = async (req, res) => {
       tmdbRating: details.rating,
       genres: details.genres || [],
       addedAt: new Date(),
-    });
+    };
 
-    await playlist.save();
+    const updated = await Playlist.findOneAndUpdate(
+      {
+        _id: id,
+        userId: req.user._id,
+        items: { $not: { $elemMatch: { tmdbId: numericId, mediaType } } },
+      },
+      {
+        $push: { items: newItem },
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      const current = await Playlist.findById(id);
+      if (!current) {
+        return res.status(404).json({ message: 'Playlist not found' });
+      }
+      if (getOwnerId(current) !== req.user._id.toString()) {
+        return res.status(403).json({ message: 'Only the owner can modify this playlist' });
+      }
+      return res.status(200).json({
+        message: 'Item already in playlist',
+        playlist: formatPlaylist(current, req.user._id),
+      });
+    }
 
     return res.status(201).json({
       message: 'Added to playlist',
-      playlist: formatPlaylist(playlist, req.user._id),
+      playlist: formatPlaylist(updated, req.user._id),
     });
   } catch (error) {
     return handleError(res, error);
@@ -356,47 +392,100 @@ const removeItemFromPlaylist = async (req, res) => {
       return res.status(400).json({ message: 'Valid numeric tmdbId is required' });
     }
 
-    const playlist = await Playlist.findById(id);
-    if (!playlist) {
-      return res.status(404).json({ message: 'Playlist not found' });
-    }
-    if (getOwnerId(playlist) !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'Only the owner can modify this playlist' });
-    }
-
     const numericId = Number(tmdbId);
-    const beforeLength = playlist.items.length;
-    playlist.items = playlist.items.filter(
-      (item) => !(item.tmdbId === numericId && item.mediaType === mediaType)
+
+    const updated = await Playlist.findOneAndUpdate(
+      {
+        _id: id,
+        userId: req.user._id,
+        items: { $elemMatch: { tmdbId: numericId, mediaType } },
+      },
+      {
+        $pull: { items: { tmdbId: numericId, mediaType } },
+      },
+      { new: true }
     );
 
-    if (playlist.items.length === beforeLength) {
+    if (!updated) {
+      const existing = await Playlist.findById(id).select('userId').lean();
+      if (!existing) {
+        return res.status(404).json({ message: 'Playlist not found' });
+      }
+      if (getOwnerId(existing) !== req.user._id.toString()) {
+        return res.status(403).json({ message: 'Only the owner can modify this playlist' });
+      }
       return res.status(404).json({ message: 'Item not found in playlist' });
     }
 
-    await playlist.save();
     return res.status(200).json({
       message: 'Removed from playlist',
-      playlist: formatPlaylist(playlist, req.user._id),
+      playlist: formatPlaylist(updated, req.user._id),
     });
   } catch (error) {
     return handleError(res, error);
   }
 };
 
-const toggleArrayMembership = async (playlist, userId, arrayField, countField) => {
-  const userIdStr = userId.toString();
-  const alreadyPresent = playlist[arrayField].some((id) => id.toString() === userIdStr);
+const toggleArrayMembershipAtomic = async ({ id, userId, arrayField, countField, forbiddenMessage }) => {
+  const accessFilter = {
+    $or: [{ visibility: 'public' }, { userId }],
+  };
 
-  if (alreadyPresent) {
-    playlist[arrayField] = playlist[arrayField].filter((id) => id.toString() !== userIdStr);
-  } else {
-    playlist[arrayField].push(userId);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const added = await Playlist.findOneAndUpdate(
+      {
+        _id: id,
+        ...accessFilter,
+        [arrayField]: { $ne: userId },
+      },
+      {
+        $addToSet: { [arrayField]: userId },
+        $inc: { [countField]: 1 },
+      },
+      { new: true }
+    );
+
+    if (added) {
+      return { active: true, count: Math.max(0, added[countField] || 0) };
+    }
+
+    const removed = await Playlist.findOneAndUpdate(
+      {
+        _id: id,
+        ...accessFilter,
+        [arrayField]: userId,
+      },
+      {
+        $pull: { [arrayField]: userId },
+        $inc: { [countField]: -1 },
+      },
+      { new: true }
+    );
+
+    if (removed) {
+      if ((removed[countField] || 0) < 0) {
+        await Playlist.updateOne({ _id: id }, { $max: { [countField]: 0 } });
+        return { active: false, count: 0 };
+      }
+      return { active: false, count: removed[countField] || 0 };
+    }
+
+    const existing = await Playlist.findById(id).select('userId visibility').lean();
+    if (!existing) {
+      const err = new Error('Playlist not found');
+      err.statusCode = 404;
+      throw err;
+    }
+    if (existing.visibility === 'private' && getOwnerId(existing) !== userId.toString()) {
+      const err = new Error(forbiddenMessage);
+      err.statusCode = 403;
+      throw err;
+    }
   }
 
-  playlist[countField] = playlist[arrayField].length;
-  await playlist.save();
-  return !alreadyPresent;
+  const err = new Error('Could not update playlist state. Please try again.');
+  err.statusCode = 409;
+  throw err;
 };
 
 const toggleLikePlaylist = async (req, res) => {
@@ -406,20 +495,18 @@ const toggleLikePlaylist = async (req, res) => {
       return res.status(400).json({ message: 'Invalid playlist id' });
     }
 
-    const playlist = await Playlist.findById(id);
-    if (!playlist) {
-      return res.status(404).json({ message: 'Playlist not found' });
-    }
-    if (playlist.visibility === 'private' && getOwnerId(playlist) !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'Cannot like a private playlist' });
-    }
-
-    const liked = await toggleArrayMembership(playlist, req.user._id, 'likedBy', 'likesCount');
+    const { active: liked, count: likesCount } = await toggleArrayMembershipAtomic({
+      id,
+      userId: req.user._id,
+      arrayField: 'likedBy',
+      countField: 'likesCount',
+      forbiddenMessage: 'Cannot like a private playlist',
+    });
 
     return res.status(200).json({
       message: liked ? 'Playlist liked' : 'Playlist unliked',
       liked,
-      likesCount: playlist.likesCount,
+      likesCount,
     });
   } catch (error) {
     return handleError(res, error);
@@ -433,20 +520,18 @@ const toggleSavePlaylist = async (req, res) => {
       return res.status(400).json({ message: 'Invalid playlist id' });
     }
 
-    const playlist = await Playlist.findById(id);
-    if (!playlist) {
-      return res.status(404).json({ message: 'Playlist not found' });
-    }
-    if (playlist.visibility === 'private' && getOwnerId(playlist) !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'Cannot save a private playlist' });
-    }
-
-    const saved = await toggleArrayMembership(playlist, req.user._id, 'savedBy', 'savesCount');
+    const { active: saved, count: savesCount } = await toggleArrayMembershipAtomic({
+      id,
+      userId: req.user._id,
+      arrayField: 'savedBy',
+      countField: 'savesCount',
+      forbiddenMessage: 'Cannot save a private playlist',
+    });
 
     return res.status(200).json({
       message: saved ? 'Playlist saved' : 'Playlist unsaved',
       saved,
-      savesCount: playlist.savesCount,
+      savesCount,
     });
   } catch (error) {
     return handleError(res, error);

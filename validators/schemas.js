@@ -133,10 +133,10 @@ const updateProfileSchema = z.object({
       .string()
       .trim()
       .min(3, 'Username must be at least 3 characters')
-      .max(30, 'Username cannot exceed 30 characters')
+      .max(15, 'Username cannot exceed 15 characters')
       .optional()
   ),
-  bio: z.string().trim().max(250, 'Bio cannot exceed 250 characters').optional(),
+  bio: z.string().trim().max(160, 'Bio cannot exceed 160 characters').optional(),
 });
 
 const aiChatBodySchema = z.object({

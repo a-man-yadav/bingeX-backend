@@ -9,6 +9,7 @@ const {
   resetPassword,
   logout,
   getMe,
+  getCsrfToken,
 } = require('../controllers/auth.controller');
 const { protect } = require('../middlewares/auth.middleware');
 const { authLimiter, otpLimiter } = require('../middlewares/rateLimit.middleware');
@@ -33,6 +34,7 @@ router.post('/reset-password', otpLimiter, validate({ body: resetPasswordSchema 
 router.post('/login', authLimiter, validate({ body: loginSchema }), login);
 router.post('/google', authLimiter, validate({ body: googleAuthSchema }), googleAuth);
 
+router.get('/csrf-token', getCsrfToken);
 router.post('/logout', logout);
 router.get('/me', protect, getMe);
 

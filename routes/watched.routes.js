@@ -17,6 +17,7 @@ const {
   getWatchedList,
   getWatchedStatus,
   getContinueWatching,
+  getSeriesProgress,
 } = require('../controllers/watched.controller');
 
 const router = express.Router();
@@ -25,6 +26,7 @@ router.use(protect);
 
 router.get('/', getWatchedList);
 router.get('/continue-watching', getContinueWatching);
+router.get('/progress', getSeriesProgress);
 router.get('/:mediaType/:tmdbId', validate({ params: mediaParamsSchema }), getWatchedStatus);
 router.post(
   '/movie/:tmdbId',

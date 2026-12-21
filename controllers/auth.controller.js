@@ -4,13 +4,24 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/user.model');
 const { redis } = require('../db/redis');
-const { sendOtpNotification } = require('../services/otp.service');
+const { ensureCsrfToken } = require('../middlewares/csrf.middleware');
+const otpService = require('../services/otp.service');
 
 const COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const OTP_TTL_SECONDS = 300;
 const OTP_COOLDOWN_SECONDS = 60;
 const MAX_OTP_ATTEMPTS = 5;
+const MIN_FORGOT_PASSWORD_MS = 150;
+const FORGOT_PASSWORD_RESPONSE_MESSAGE =
+  'If an account exists with this email, a password reset OTP has been sent.';
 const EMAIL_REGEX = /^\S+@\S+\.\S+$/;
+
+const waitMinimumDuration = async (startedAt, minMs) => {
+  const remaining = minMs - (Date.now() - startedAt);
+  if (remaining > 0) {
+    await new Promise((resolve) => setTimeout(resolve, remaining));
+  }
+};
 
 const otpKey = (value) => `otp:signup:${value}`;
 const otpCooldownKey = (value) => `otp:cooldown:${value}`;
@@ -47,9 +58,17 @@ const generateToken = (user) => {
     throw new Error('JWT_SECRET is not configured in .env');
   }
 
-  return jwt.sign({ id: user._id, role: user.role }, secret, {
-    expiresIn: process.env.JWT_EXPIRES_IN || '7d',
-  });
+  return jwt.sign(
+    {
+      id: user._id,
+      role: user.role,
+      tokenVersion: user.tokenVersion ?? 0,
+    },
+    secret,
+    {
+      expiresIn: process.env.JWT_EXPIRES_IN || '7d',
+    }
+  );
 };
 
 const sanitizeUser = (user) => ({
@@ -73,7 +92,7 @@ const getCookieOptions = () => {
   };
 };
 
-const sendAuthResponse = (res, statusCode, user, message) => {
+const sendAuthResponse = (req, res, statusCode, user, message) => {
   const token = generateToken(user);
 
   res.cookie('token', token, {
@@ -81,9 +100,12 @@ const sendAuthResponse = (res, statusCode, user, message) => {
     maxAge: COOKIE_MAX_AGE_MS,
   });
 
+  const csrfToken = ensureCsrfToken(req, res);
+
   return res.status(statusCode).json({
     message,
     user: sanitizeUser(user),
+    csrfToken,
   });
 };
 
@@ -138,7 +160,7 @@ const issueOtpRecord = async ({ key, cooldownKey, contactType, contactValue, dat
   await redis.set(key, payload, 'EX', OTP_TTL_SECONDS);
   await redis.set(cooldownKey, '1', 'EX', OTP_COOLDOWN_SECONDS);
   try {
-    await sendOtpNotification({ type: contactType, to: contactValue, otp, purpose });
+    await otpService.sendOtpNotification({ type: contactType, to: contactValue, otp, purpose });
   } catch (err) {
     await redis.del(key, cooldownKey).catch(() => {});
     throw err;
@@ -281,7 +303,7 @@ const verifyOtp = async (req, res) => {
 
     await redis.del(key, otpCooldownKey(contact.value));
 
-    return sendAuthResponse(res, 201, user, 'Account verified and created successfully');
+    return sendAuthResponse(req, res, 201, user, 'Account verified and created successfully');
   } catch (error) {
     return handleControllerError(res, error);
   }
@@ -356,7 +378,7 @@ const login = async (req, res) => {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
 
-    return sendAuthResponse(res, 200, user, 'Login successful');
+    return sendAuthResponse(req, res, 200, user, 'Login successful');
   } catch (error) {
     return handleControllerError(res, error);
   }
@@ -434,7 +456,7 @@ const googleAuth = async (req, res) => {
       });
     }
 
-    return sendAuthResponse(res, 200, user, 'Google authentication successful');
+    return sendAuthResponse(req, res, 200, user, 'Google authentication successful');
   } catch (error) {
     return handleControllerError(res, error);
   }
@@ -442,35 +464,57 @@ const googleAuth = async (req, res) => {
 
 /**
  * Send a password reset OTP to an existing user's email via Redis.
+ * Always responds identically with normalized timing to prevent account enumeration.
  */
 const forgotPassword = async (req, res) => {
+  const startedAt = Date.now();
   try {
     const contact = resolveEmailContact(req.body);
     if (contact.error) {
       return res.status(400).json({ message: contact.error });
     }
 
-    const user = await User.findOne({ email: contact.value });
-    if (!user) {
-      return res.status(200).json({
-        message: 'If an account exists with this email, an OTP has been sent.',
-      });
-    }
+    ensureOtpRedisReady();
 
-    const { cooldown } = await issueOtpRecord({
-      key: resetOtpKey(contact.value),
-      cooldownKey: resetCooldownKey(contact.value),
-      contactType: 'email',
-      contactValue: contact.value,
-      purpose: 'reset',
-    });
-
-    if (cooldown) {
+    const cooldownKey = resetCooldownKey(contact.value);
+    const cooldownActive = await redis.get(cooldownKey);
+    if (cooldownActive) {
+      await waitMinimumDuration(startedAt, MIN_FORGOT_PASSWORD_MS);
       return res.status(429).json({ message: 'Please wait before requesting another OTP' });
     }
 
+    await redis.set(cooldownKey, '1', 'EX', OTP_COOLDOWN_SECONDS);
+
+    const user = await User.findOne({ email: contact.value }).select('_id').lean();
+    if (user) {
+      const otp = crypto.randomInt(100000, 1000000).toString();
+      const key = resetOtpKey(contact.value);
+      const payload = JSON.stringify({
+        otpHash: hashOtp(otp),
+        attempts: 0,
+      });
+
+      await redis.set(key, payload, 'EX', OTP_TTL_SECONDS);
+
+      // Dispatch email asynchronously so network/SMTP latency cannot leak whether the email exists
+      Promise.resolve()
+        .then(() =>
+          otpService.sendOtpNotification({
+            type: 'email',
+            to: contact.value,
+            otp,
+            purpose: 'reset',
+          })
+        )
+        .catch((err) => {
+          console.error(`Password reset OTP delivery failed (${contact.value}):`, err.message);
+          redis.del(key).catch(() => {});
+        });
+    }
+
+    await waitMinimumDuration(startedAt, MIN_FORGOT_PASSWORD_MS);
     return res.status(200).json({
-      message: 'Password reset OTP sent to email',
+      message: FORGOT_PASSWORD_RESPONSE_MESSAGE,
       expiresIn: OTP_TTL_SECONDS,
     });
   } catch (error) {
@@ -509,7 +553,10 @@ const resetPassword = async (req, res) => {
 
     const user = await User.findOne({ email: contact.value }).select('+password');
     if (!user) {
-      return res.status(404).json({ message: 'User not found' });
+      await redis.del(key);
+      return res.status(400).json({
+        message: 'OTP expired or not found. Please request a new password reset.',
+      });
     }
 
     user.password = newPassword;
@@ -535,10 +582,19 @@ const logout = (req, res) => {
 };
 
 /**
- * Return the currently authenticated user.
+ * Return the currently authenticated user and ensure a bound CSRF token exists.
  */
 const getMe = (req, res) => {
-  return res.status(200).json({ user: sanitizeUser(req.user) });
+  const csrfToken = ensureCsrfToken(req, res);
+  return res.status(200).json({ user: sanitizeUser(req.user), csrfToken });
+};
+
+/**
+ * Issue/refresh a CSRF token bound to an httpOnly cookie for cross-origin SPAs.
+ */
+const getCsrfToken = (req, res) => {
+  const csrfToken = ensureCsrfToken(req, res);
+  return res.status(200).json({ csrfToken });
 };
 
 module.exports = {
@@ -551,4 +607,5 @@ module.exports = {
   resetPassword,
   logout,
   getMe,
+  getCsrfToken,
 };

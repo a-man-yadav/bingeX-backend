@@ -110,12 +110,19 @@ const userSchema = new mongoose.Schema(
       enum: ['user', 'admin'],
       default: 'user',
     },
+    tokenVersion: {
+      type: Number,
+      default: 0,
+    },
   },
   { timestamps: true }
 );
 
 userSchema.pre('save', async function () {
   if (!this.isModified('password') || !this.password || this.$locals?.skipPasswordHash) return;
+  if (!this.isNew) {
+    this.tokenVersion = (this.tokenVersion ?? 0) + 1;
+  }
   this.password = await bcrypt.hash(this.password, 10);
 });
 
