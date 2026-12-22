@@ -82,6 +82,45 @@ const reconcileUserStats = async (userId, session = null) => {
   );
 };
 
+const incrementUserStats = async (userId, deltas, session = null) => {
+  const inc = {};
+  let hasNegative = false;
+  for (const [key, val] of Object.entries(deltas)) {
+    if (val) {
+      inc[key] = val;
+      if (val < 0) hasNegative = true;
+    }
+  }
+  if (Object.keys(inc).length === 0) return;
+
+  if (!hasNegative) {
+    await User.updateOne({ _id: userId }, { $inc: inc }, withSession({}, session));
+    return;
+  }
+
+  const updated = await User.findByIdAndUpdate(
+    userId,
+    { $inc: inc },
+    withSession(
+      {
+        new: true,
+        select: 'moviesWatchedCount seriesCompletedCount movieWatchMinutes seriesWatchMinutes',
+      },
+      session
+    )
+  );
+
+  if (
+    updated &&
+    ((updated.moviesWatchedCount || 0) < 0 ||
+      (updated.movieWatchMinutes || 0) < 0 ||
+      (updated.seriesCompletedCount || 0) < 0 ||
+      (updated.seriesWatchMinutes || 0) < 0)
+  ) {
+    await reconcileUserStats(userId, session);
+  }
+};
+
 const buildSnapshot = (details, mediaType) => ({
   name: details.name,
   year: details.launchYear,
@@ -91,7 +130,12 @@ const buildSnapshot = (details, mediaType) => ({
   mediaType,
 });
 
-const removeFromWatchlistIfPresent = async (userId, tmdbId, mediaType, session = null, onRollback = null) => {
+const removeFromWatchlistIfPresent = async (user, tmdbId, mediaType, session = null, onRollback = null) => {
+  if (Array.isArray(user?.watchlist) && user.watchlist.length === 0) {
+    return;
+  }
+
+  const userId = user._id || user;
   const removed = await Watchlist.findOneAndDelete(
     { userId, tmdbId, mediaType },
     withSession({}, session)
@@ -112,45 +156,8 @@ const removeFromWatchlistIfPresent = async (userId, tmdbId, mediaType, session =
   }
 };
 
-const ensureSeriesWatchedDoc = async ({ userId, tmdbId, seriesDetails, now, session, onRollback }) => {
-  const query = { userId, tmdbId, mediaType: 'tv' };
-  const existing = await Watched.findOne(query, null, withSession({}, session));
-  if (existing) {
-    return { doc: existing, created: false };
-  }
-
-  try {
-    const doc = await Watched.findOneAndUpdate(
-      query,
-      {
-        $setOnInsert: {
-          userId,
-          tmdbId,
-          ...buildSnapshot(seriesDetails, 'tv'),
-          totalMinutes: 0,
-          totalEpisodes: Number(seriesDetails.totalEpisodes) || 0,
-          watchedEpisodes: [],
-          isCompleted: false,
-          lastWatchedAt: now,
-        },
-      },
-      withSession({ upsert: true, new: true }, session)
-    );
-    onRollback?.(() =>
-      Watched.deleteOne({ _id: doc._id, watchedEpisodes: { $size: 0 } })
-    );
-    return { doc, created: true };
-  } catch (error) {
-    if (!session && error.code === 11000) {
-      const doc = await Watched.findOne(query);
-      if (doc) return { doc, created: false };
-    }
-    throw error;
-  }
-};
-
 const addEpisodesAtomically = async ({
-  userId,
+  user,
   tmdbId,
   seriesDetails,
   candidateEpisodes,
@@ -158,113 +165,187 @@ const addEpisodesAtomically = async ({
   session,
   onRollback,
 }) => {
-  const { doc: initialDoc } = await ensureSeriesWatchedDoc({
-    userId,
-    tmdbId,
-    seriesDetails,
-    now,
-    session,
-    onRollback,
-  });
+  const userId = user._id;
+  const totalEpisodes = Number(seriesDetails.totalEpisodes) || 0;
+  const query = { userId, tmdbId, mediaType: 'tv' };
 
-  let latestDoc = initialDoc;
-  const pushedEpisodes = [];
-  let addedMinutes = 0;
+  let existing = await Watched.findOne(query, null, withSession({}, session));
 
-  for (const ep of candidateEpisodes) {
-    const updated = await Watched.findOneAndUpdate(
-      {
-        userId,
-        tmdbId,
-        mediaType: 'tv',
-        watchedEpisodes: {
-          $not: {
-            $elemMatch: {
-              seasonNumber: ep.seasonNumber,
-              episodeNumber: ep.episodeNumber,
-            },
-          },
-        },
-      },
-      {
-        $push: {
-          watchedEpisodes: {
-            seasonNumber: ep.seasonNumber,
-            episodeNumber: ep.episodeNumber,
-            runtimeMinutes: ep.runtimeMinutes,
-            watchedAt: now,
-          },
-        },
-        $inc: { totalMinutes: ep.runtimeMinutes },
-        $set: { lastWatchedAt: now },
-      },
-      withSession({ new: true }, session)
-    );
+  if (!existing) {
+    const episodeDocs = candidateEpisodes.map((ep) => ({
+      seasonNumber: ep.seasonNumber,
+      episodeNumber: ep.episodeNumber,
+      runtimeMinutes: ep.runtimeMinutes,
+      watchedAt: now,
+    }));
+    const addedMinutes = candidateEpisodes.reduce((sum, ep) => sum + ep.runtimeMinutes, 0);
+    const nowCompleted = totalEpisodes > 0 && episodeDocs.length >= totalEpisodes;
 
-    if (updated) {
-      latestDoc = updated;
-      pushedEpisodes.push(ep);
-      addedMinutes += ep.runtimeMinutes;
-    }
-  }
-
-  if (pushedEpisodes.length > 0) {
-    onRollback?.(async () => {
-      for (const ep of pushedEpisodes) {
-        await Watched.findOneAndUpdate(
+    try {
+      const [createdDoc] = await Watched.create(
+        [
           {
             userId,
             tmdbId,
-            mediaType: 'tv',
+            ...buildSnapshot(seriesDetails, 'tv'),
+            totalMinutes: addedMinutes,
+            totalEpisodes,
+            watchedEpisodes: episodeDocs,
+            isCompleted: nowCompleted,
+            lastWatchedAt: now,
+          },
+        ],
+        withSession({}, session)
+      );
+      onRollback?.(() => Watched.deleteOne({ _id: createdDoc._id }));
+
+      await incrementUserStats(
+        userId,
+        {
+          seriesWatchMinutes: addedMinutes,
+          seriesCompletedCount: nowCompleted ? 1 : 0,
+        },
+        session
+      );
+      await removeFromWatchlistIfPresent(user, tmdbId, 'tv', session, onRollback);
+
+      return {
+        watched: createdDoc,
+        addedEpisodesCount: episodeDocs.length,
+        addedMinutes,
+      };
+    } catch (error) {
+      if (!session && error.code === 11000) {
+        existing = await Watched.findOne(query);
+        if (!existing) throw error;
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  const existingKeys = new Set(
+    (existing.watchedEpisodes || []).map((ep) => `${ep.seasonNumber}:${ep.episodeNumber}`)
+  );
+  const missing = candidateEpisodes.filter(
+    (ep) => !existingKeys.has(`${ep.seasonNumber}:${ep.episodeNumber}`)
+  );
+
+  if (missing.length === 0) {
+    await removeFromWatchlistIfPresent(user, tmdbId, 'tv', session, onRollback);
+    return {
+      watched: existing,
+      addedEpisodesCount: 0,
+      addedMinutes: 0,
+    };
+  }
+
+  const wasCompleted = Boolean(existing.isCompleted);
+  const episodeDocs = missing.map((ep) => ({
+    seasonNumber: ep.seasonNumber,
+    episodeNumber: ep.episodeNumber,
+    runtimeMinutes: ep.runtimeMinutes,
+    watchedAt: now,
+  }));
+  const addedMinutes = missing.reduce((sum, ep) => sum + ep.runtimeMinutes, 0);
+  const projectedTotalWatched = existingKeys.size + episodeDocs.length;
+  const nowCompleted = totalEpisodes > 0 && projectedTotalWatched >= totalEpisodes;
+
+  const updateFilter =
+    missing.length === 1
+      ? {
+          userId,
+          tmdbId,
+          mediaType: 'tv',
+          watchedEpisodes: {
+            $not: {
+              $elemMatch: {
+                seasonNumber: missing[0].seasonNumber,
+                episodeNumber: missing[0].episodeNumber,
+              },
+            },
+          },
+        }
+      : {
+          _id: existing._id,
+          $nor: missing.map((ep) => ({
             watchedEpisodes: {
               $elemMatch: {
                 seasonNumber: ep.seasonNumber,
                 episodeNumber: ep.episodeNumber,
               },
             },
-          },
-          {
-            $pull: {
-              watchedEpisodes: {
-                seasonNumber: ep.seasonNumber,
-                episodeNumber: ep.episodeNumber,
-              },
-            },
-            $inc: { totalMinutes: -ep.runtimeMinutes },
-          }
-        );
-      }
-      await Watched.deleteOne({ userId, tmdbId, mediaType: 'tv', watchedEpisodes: { $size: 0 } });
-    });
+          })),
+        };
 
-    const totalEpisodes = Number(seriesDetails.totalEpisodes) || 0;
-    const nowCompleted =
-      totalEpisodes > 0 && latestDoc.watchedEpisodes.length >= totalEpisodes;
+  const pushSpec = missing.length === 1 ? episodeDocs[0] : { $each: episodeDocs };
 
-    if (
-      latestDoc.isCompleted !== nowCompleted ||
-      (totalEpisodes > 0 && latestDoc.totalEpisodes !== totalEpisodes)
-    ) {
-      latestDoc = await Watched.findOneAndUpdate(
-        { _id: latestDoc._id },
-        {
-          $set: {
-            isCompleted: nowCompleted,
-            ...(totalEpisodes > 0 ? { totalEpisodes } : {}),
-          },
-        },
-        withSession({ new: true }, session)
-      );
-    }
+  const updated = await Watched.findOneAndUpdate(
+    updateFilter,
+    {
+      $push: { watchedEpisodes: pushSpec },
+      $inc: { totalMinutes: addedMinutes },
+      $set: {
+        lastWatchedAt: now,
+        isCompleted: nowCompleted,
+        ...(totalEpisodes > 0 ? { totalEpisodes } : {}),
+      },
+    },
+    withSession({ new: true }, session)
+  );
 
-    await reconcileUserStats(userId, session);
+  if (!updated) {
+    // Concurrent request already marked one of the target episodes; return current state
+    const current = await Watched.findOne(query, null, withSession({}, session));
+    await removeFromWatchlistIfPresent(user, tmdbId, 'tv', session, onRollback);
+    return {
+      watched: current || existing,
+      addedEpisodesCount: 0,
+      addedMinutes: 0,
+    };
   }
 
-  await removeFromWatchlistIfPresent(userId, tmdbId, 'tv', session, onRollback);
+  onRollback?.(async () => {
+    for (const ep of missing) {
+      await Watched.findOneAndUpdate(
+        {
+          userId,
+          tmdbId,
+          mediaType: 'tv',
+          watchedEpisodes: {
+            $elemMatch: {
+              seasonNumber: ep.seasonNumber,
+              episodeNumber: ep.episodeNumber,
+            },
+          },
+        },
+        {
+          $pull: {
+            watchedEpisodes: {
+              seasonNumber: ep.seasonNumber,
+              episodeNumber: ep.episodeNumber,
+            },
+          },
+          $inc: { totalMinutes: -ep.runtimeMinutes },
+        }
+      );
+    }
+  });
+
+  await incrementUserStats(
+    userId,
+    {
+      seriesWatchMinutes: addedMinutes,
+      seriesCompletedCount: !wasCompleted && nowCompleted ? 1 : 0,
+    },
+    session
+  );
+
+  await removeFromWatchlistIfPresent(user, tmdbId, 'tv', session, onRollback);
 
   return {
-    watched: latestDoc,
-    addedEpisodesCount: pushedEpisodes.length,
+    watched: updated,
+    addedEpisodesCount: episodeDocs.length,
     addedMinutes,
   };
 };
@@ -313,7 +394,7 @@ const markMovieWatched = async (req, res) => {
           { $set: updateFields },
           withSession({ new: true }, session)
         );
-        await removeFromWatchlistIfPresent(req.user._id, numericId, 'movie', session, onRollback);
+        await removeFromWatchlistIfPresent(req.user, numericId, 'movie', session, onRollback);
         return { created: false, watched: updated };
       }
 
@@ -338,8 +419,15 @@ const markMovieWatched = async (req, res) => {
       );
       onRollback?.(() => Watched.deleteOne({ _id: createdDoc._id }));
 
-      await reconcileUserStats(req.user._id, session);
-      await removeFromWatchlistIfPresent(req.user._id, numericId, 'movie', session, onRollback);
+      await incrementUserStats(
+        req.user._id,
+        {
+          moviesWatchedCount: 1,
+          movieWatchMinutes: runtimeMinutes,
+        },
+        session
+      );
+      await removeFromWatchlistIfPresent(req.user, numericId, 'movie', session, onRollback);
 
       return { created: true, watched: createdDoc };
     });
@@ -433,7 +521,7 @@ const markEpisodeWatched = async (req, res) => {
     const now = new Date();
     const { watched, addedEpisodesCount } = await runInTransaction((session, onRollback) =>
       addEpisodesAtomically({
-        userId: req.user._id,
+        user: req.user,
         tmdbId: numericId,
         seriesDetails,
         candidateEpisodes,
@@ -500,7 +588,7 @@ const markSeasonWatched = async (req, res) => {
     const { watched, addedEpisodesCount, addedMinutes } = await runInTransaction(
       (session, onRollback) =>
         addEpisodesAtomically({
-          userId: req.user._id,
+          user: req.user,
           tmdbId: numericId,
           seriesDetails,
           candidateEpisodes,
@@ -556,20 +644,59 @@ const unmarkEpisodeWatched = async (req, res) => {
         return { notFoundMessage: 'Episode not found in watched history' };
       }
 
-      const updated = await Watched.findOneAndUpdate(
+      const removedMinutes = Number(targetEp.runtimeMinutes) || 0;
+      const wasCompleted = Boolean(existing.isCompleted);
+      let finalDoc = null;
+
+      if (existing.watchedEpisodes.length === 1) {
+        const deleted = await Watched.findOneAndDelete(
+          {
+            _id: existing._id,
+            watchedEpisodes: {
+              $size: 1,
+              $elemMatch: { seasonNumber: sNum, episodeNumber: eNum },
+            },
+          },
+          withSession({}, session)
+        );
+        if (deleted) {
+          onRollback?.(() => Watched.create([deleted.toObject()]).catch(() => {}));
+          await incrementUserStats(
+            req.user._id,
+            {
+              seriesWatchMinutes: -removedMinutes,
+              seriesCompletedCount: wasCompleted ? -1 : 0,
+            },
+            session
+          );
+          return { watched: null };
+        }
+      }
+
+      const nextMinutes = Math.max(
+        0,
+        existing.watchedEpisodes.reduce(
+          (sum, ep) =>
+            ep.seasonNumber === sNum && ep.episodeNumber === eNum
+              ? sum
+              : sum + (Number(ep.runtimeMinutes) || 0),
+          0
+        )
+      );
+
+      finalDoc = await Watched.findOneAndUpdate(
         {
-          userId: req.user._id,
-          tmdbId: numericId,
-          mediaType: 'tv',
+          _id: existing._id,
           watchedEpisodes: { $elemMatch: { seasonNumber: sNum, episodeNumber: eNum } },
         },
         {
           $pull: { watchedEpisodes: { seasonNumber: sNum, episodeNumber: eNum } },
+          $set: { totalMinutes: nextMinutes, isCompleted: false },
         },
         withSession({ new: true }, session)
       );
 
-      if (!updated) {
+      if (!finalDoc) {
         return { notFoundMessage: 'Episode not found in watched history' };
       }
 
@@ -583,33 +710,29 @@ const unmarkEpisodeWatched = async (req, res) => {
               $not: { $elemMatch: { seasonNumber: sNum, episodeNumber: eNum } },
             },
           },
-          { $push: { watchedEpisodes: targetEp.toObject ? targetEp.toObject() : targetEp } }
+          {
+            $push: { watchedEpisodes: targetEp.toObject ? targetEp.toObject() : targetEp },
+            $inc: { totalMinutes: removedMinutes },
+          }
         );
       });
 
-      let finalDoc = null;
-      if (updated.watchedEpisodes.length === 0) {
-        const deleted = await Watched.findOneAndDelete(
-          { _id: updated._id, watchedEpisodes: { $size: 0 } },
+      if (finalDoc.watchedEpisodes.length === 0) {
+        await Watched.deleteOne(
+          { _id: finalDoc._id, watchedEpisodes: { $size: 0 } },
           withSession({}, session)
         );
-        if (!deleted) {
-          // Concurrent mark added another episode before delete; recompute totals
-          finalDoc = await Watched.findById(updated._id, null, withSession({}, session));
-        }
-      } else {
-        const recomputedMinutes = updated.watchedEpisodes.reduce(
-          (sum, ep) => sum + (Number(ep.runtimeMinutes) || 0),
-          0
-        );
-        finalDoc = await Watched.findByIdAndUpdate(
-          updated._id,
-          { $set: { totalMinutes: recomputedMinutes, isCompleted: false } },
-          withSession({ new: true }, session)
-        );
+        finalDoc = null;
       }
 
-      await reconcileUserStats(req.user._id, session);
+      await incrementUserStats(
+        req.user._id,
+        {
+          seriesWatchMinutes: -removedMinutes,
+          seriesCompletedCount: wasCompleted ? -1 : 0,
+        },
+        session
+      );
       return { watched: finalDoc };
     });
 
@@ -649,7 +772,17 @@ const unmarkWatched = async (req, res) => {
       if (!watched) return null;
 
       onRollback?.(() => Watched.create([watched.toObject()]).catch(() => {}));
-      await reconcileUserStats(req.user._id, session);
+      const deltas =
+        mediaType === 'movie'
+          ? {
+              moviesWatchedCount: -1,
+              movieWatchMinutes: -(Number(watched.totalMinutes) || 0),
+            }
+          : {
+              seriesCompletedCount: watched.isCompleted ? -1 : 0,
+              seriesWatchMinutes: -(Number(watched.totalMinutes) || 0),
+            };
+      await incrementUserStats(req.user._id, deltas, session);
       return watched;
     });
 

@@ -540,20 +540,24 @@ describe('6. Concurrency: atomic episode updates & atomic playlist operations', 
       session: async () => [{ _id: 'tv', count: 1, totalMinutes, completedCount: 0 }],
     }));
     mock.method(Watchlist, 'findOneAndDelete', async () => null);
-    let recordedStats = null;
+    let recordedMinutes = 0;
     mock.method(User, 'updateOne', async (_filter, update) => {
-      recordedStats = update.$set;
+      if (update?.$inc?.seriesWatchMinutes) {
+        recordedMinutes += update.$inc.seriesWatchMinutes;
+      } else if (update?.$set?.seriesWatchMinutes !== undefined) {
+        recordedMinutes = update.$set.seriesWatchMinutes;
+      }
     });
 
     const res1 = createMockRes();
     const res2 = createMockRes();
     await Promise.all([
       watchedController.markEpisodeWatched(
-        { user: { _id: userId }, params: { tmdbId: '55', seasonNumber: '1', episodeNumber: '1' }, body: {} },
+        { user: { _id: userId, watchlist: [] }, params: { tmdbId: '55', seasonNumber: '1', episodeNumber: '1' }, body: {} },
         res1
       ),
       watchedController.markEpisodeWatched(
-        { user: { _id: userId }, params: { tmdbId: '55', seasonNumber: '1', episodeNumber: '2' }, body: {} },
+        { user: { _id: userId, watchlist: [] }, params: { tmdbId: '55', seasonNumber: '1', episodeNumber: '2' }, body: {} },
         res2
       ),
     ]);
@@ -562,7 +566,7 @@ describe('6. Concurrency: atomic episode updates & atomic playlist operations', 
     assert.equal(res2.statusCode, 200);
     assert.equal(watchedEpisodes.length, 2);
     assert.equal(totalMinutes, 95);
-    assert.equal(recordedStats.seriesWatchMinutes, 95);
+    assert.equal(recordedMinutes, 95);
   });
 
   it('toggleLikePlaylist uses atomic $addToSet/$ne and $pull updates cleanly', async () => {
